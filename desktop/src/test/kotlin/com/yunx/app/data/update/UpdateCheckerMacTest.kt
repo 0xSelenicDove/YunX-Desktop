@@ -16,7 +16,22 @@ class UpdateCheckerMacTest {
     }
 
     @Test
-    fun `adds the Mac build number to the version only on a Mac`() {
+    fun `leaves the build number out of the first Mac build of a version`() {
+        assertEquals("1.3.5-macos", UpdateChecker.versionName("1.3.5", macBuild = 1, isMac = true))
+        assertEquals("1.3.5", UpdateChecker.versionName("1.3.5", macBuild = 1, isMac = false))
+    }
+
+    @Test
+    fun `orders releases without a build number`() {
+        assertTrue(UpdateChecker.compareVersions("v1.3.5-macos", "1.3.4-macos.4") > 0)
+        assertTrue(UpdateChecker.compareVersions("v1.3.5-macos.2", "1.3.5-macos") > 0)
+        assertTrue(UpdateChecker.compareVersions("v1.3.6-macos", "1.3.5-macos.2") > 0)
+        assertEquals(0, UpdateChecker.compareVersions("v1.3.5-macos", "1.3.5-macos"))
+        assertTrue(UpdateChecker.compareVersions("v1.3.4-macos", "1.3.4-macos.4") < 0)
+    }
+
+    @Test
+    fun `adds the build number to later Mac builds only on a Mac`() {
         assertEquals("1.3.4-macos.2", UpdateChecker.versionName("1.3.4", macBuild = 2, isMac = true))
         assertEquals("1.3.4", UpdateChecker.versionName("1.3.4", macBuild = 2, isMac = false))
     }

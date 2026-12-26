@@ -210,12 +210,19 @@ object UpdateChecker {
 
     fun currentVersion(): String = versionName()
 
-    /** macOS 版带构建序号（如 1.3.4-macos.2），与发布标签一致，同一版本号的新构建才能被检测到 */
+    /**
+     * macOS 版的版本名，与发布标签一致：首个构建不带序号（1.3.5-macos），
+     * 同一版本号再次发布时带序号（1.3.5-macos.2），这样新构建才能被检测到。
+     */
     internal fun versionName(
         version: String = PC_VERSION,
         macBuild: Int = APP_MAC_BUILD,
         isMac: Boolean = MacKeychain.isMac
-    ): String = if (isMac) "$version-macos.$macBuild" else version
+    ): String = when {
+        !isMac -> version
+        macBuild > 1 -> "$version-macos.$macBuild"
+        else -> "$version-macos"
+    }
 
     /**
      * 请求 GitHub 最新 Release。

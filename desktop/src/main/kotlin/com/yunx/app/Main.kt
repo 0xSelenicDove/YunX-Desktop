@@ -26,6 +26,7 @@ import com.yunx.app.ui.jcef.runJcefSmoke
 import com.yunx.app.ui.theme.ComposeEmptyActivityTheme
 import com.yunx.app.util.DarkMode
 import com.yunx.app.util.DesktopActions
+import com.yunx.app.util.FilePreferencesFactory
 import com.yunx.app.util.RenderApiChooser
 import com.yunx.app.util.SingleInstance
 import com.yunx.app.util.TrayManager
@@ -37,6 +38,8 @@ import androidx.compose.ui.graphics.toComposeImageBitmap
 // 关掉「退出时弹原生 Error 对话框」这个默认行为（见 application{} 里的 windowErrorHandler）
 @OptIn(androidx.compose.ui.ExperimentalComposeUiApi::class)
 fun main(args: Array<String>) {
+    // 偏好存本地文件、不再写注册表（macOS 除外）；必须早于任何 Preferences 访问
+    FilePreferencesFactory.installAsDefault(isMac = MacKeychain.isMac)
     // 渲染后端：默认 OPENGL（GPU 渲染，动画流畅且文字清晰，2026-09-05 用户实测确认）。
     // 实测数据（125% DPI）：SOFTWARE 每帧 CPU 光栅化约 130 万像素，设置/下载页持续交互只有
     // ~10 FPS 且 UI 线程饱和；DIRECT3D 动画流畅但文字灰度发虚且 hinting 调节无效；
