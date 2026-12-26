@@ -236,7 +236,7 @@ Firefox 不加密，不会询问。
 
 ## 支持开发
 
-- **GitHub Star**：给上游 [tidain/YunX-Desktop](https://github.com/tidain/YunX-Desktop) 点个 Star ⭐
+- **GitHub Star**：给本仓库和上游 [tidain/YunX-Desktop](https://github.com/tidain/YunX-Desktop) 点个 Star ⭐
 
 - **提交 Issues**：macOS 版的 Bug 或建议请反馈到[本仓库](https://github.com/0xSelenicDove/YunX-Desktop/issues)
 
