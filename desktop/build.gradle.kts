@@ -7,54 +7,15 @@ plugins {
 }
 
 val isMac = System.getProperty("os.name").startsWith("Mac")
-val macJcefJvmArgs = listOf(
+// MacMenuBarIcon 弹出菜单时要访问 AWT 的原生 peer
+val macAwtJvmArgs = listOf(
     "--add-opens=java.desktop/sun.awt=ALL-UNNAMED",
-    "--add-opens=java.desktop/sun.lwawt=ALL-UNNAMED",
     "--add-opens=java.desktop/sun.lwawt.macosx=ALL-UNNAMED"
 )
 val isArm64 = System.getProperty("os.arch") in listOf("aarch64", "arm64")
 val javafxPlatform = if (isMac) (if (isArm64) "mac-aarch64" else "mac") else "win"
-val jcefPlatform = if (isMac) (if (isArm64) "macosx-arm64" else "macosx-amd64") else "windows-amd64"
-
-// Patch the pinned upstream macOS API, keeping the rest of the dependency intact.
-// CefClient.onGotFocus -> setFocus -> onGotFocus recurses on AppKit (StackOverflowError).
-val macJcefVersion = "jcef-17e805a+cef-152.0.6+g708dc14+chromium-152.0.7977.83"
-val macJcefApi by configurations.creating { isTransitive = false }
-val macJcefSources by configurations.creating { isTransitive = false }
-val patchedJcefSource = layout.buildDirectory.dir("generated/jcef")
-val patchMacJcef by tasks.registering {
-    inputs.files(macJcefSources)
-    outputs.dir(patchedJcefSource)
-    doLast {
-        val source = zipTree(macJcefSources.singleFile).matching { include("org/cef/CefClient.java") }.singleFile.readText()
-        val old = "        browser.setFocus(true);"
-        check(source.split(old).size == 2) { "Upstream JCEF focus code changed; review the patch" }
-        val target = patchedJcefSource.get().file("org/cef/CefClient.java").asFile
-        target.parentFile.mkdirs()
-        target.writeText(source.replace(old, "        // AppKit already granted focus; requesting it here recursively re-enters this callback.")
-            .replace("new Integer(identifier)", "Integer.valueOf(identifier)"))
-    }
-}
-val compileMacJcef by tasks.registering(JavaCompile::class) {
-    dependsOn(patchMacJcef)
-    source(patchedJcefSource)
-    classpath = macJcefApi
-    destinationDirectory.set(layout.buildDirectory.dir("classes/patchedJcef"))
-    options.release.set(17)
-}
-val macJcefJar by tasks.registering(Jar::class) {
-    dependsOn(compileMacJcef)
-    archiveFileName.set("jcef-api-macos-patched.jar")
-    from({ zipTree(macJcefApi.singleFile) }) { exclude("org/cef/CefClient*.class") }
-    from(compileMacJcef.flatMap { it.destinationDirectory })
-}
 
 dependencies {
-    if (isMac) {
-        macJcefApi("me.friwi:jcef-api:$macJcefVersion")
-        macJcefSources("me.friwi:jcef-api:$macJcefVersion:sources")
-        implementation(files(macJcefJar))
-    }
     implementation(compose.desktop.currentOs)
     implementation(compose.material3)
     // ★ 图标：**不要**改回 compose.materialIconsExtended —— 完整包有 36 MB（5000+ 图标），
@@ -105,26 +66,10 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.14.0")
     implementation("net.java.dev.jna:jna-platform:5.14.0")
 
-    // 方案 B：内嵌 Chromium 浏览器（JCEF），jcefmaven 负责原生库装载
-    implementation("me.friwi:jcefmaven:${if (isMac) "152.0.6" else "132.3.1"}") {
-        // jogl / gluegen 只服务于 JCEF 的离屏渲染（OSR）；本项目用窗口态浏览器
-        // （createBrowser + createImmediately），不打进安装包可省约 5.4 MB。
-        // ★ 若将来改用 OSR（无窗口渲染），必须去掉这两条排除。
-        if (isMac) exclude(group = "me.friwi", module = "jcef-api")
-        exclude(group = "me.friwi", module = "jogl-all")
-        exclude(group = "me.friwi", module = "gluegen-rt")
-    }
-    // ★ 原生库只在开发运行（gradle run）时由 jcefmaven 从 classpath 里取；
-    //   发布包不随带这个 120MB 的 jar，改由打包脚本用 JcefNativesPacker 重打成
-    //   app\jcef-natives.tar.gz（裁剪语言包），首次使用时由 JcefNativesInstaller 解开。
-    //   见 portable-package.ps1 [2c/5] 与 ui/jcef/JcefNativesInstaller.kt。
-    val jcefVersion = if (isMac) "jcef-17e805a+cef-152.0.6+g708dc14+chromium-152.0.7977.83"
-        else "jcef-1770317+cef-132.3.1+g144febe+chromium-132.0.6834.83"
-    implementation("me.friwi:jcef-natives-$jcefPlatform:$jcefVersion")
-
-    // tar.gz 读写：CEF 原生库发布包（打包期重打成 gzip，运行期自解包）
-    // jcefmaven 已传递引入 commons-compress，这里显式声明版本以保证稳定
-    implementation("org.apache.commons:commons-compress:1.27.1")
+    // 方案 B：内嵌浏览器用系统 WebKit（见 macos/webkit/YunXWebView.m）。
+    // 上游的 JCEF 代码保留以便合并上游改动，只参与编译，不进应用包。
+    compileOnly("me.friwi:jcefmaven:132.3.1")
+    compileOnly("org.apache.commons:commons-compress:1.27.1")
 
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")
@@ -187,7 +132,7 @@ val generateAppVersion by tasks.registering {
 kotlin.sourceSets["main"].kotlin.srcDir(generateAppVersion)
 
 tasks.withType<Test> {
-    if (isMac) jvmArgs(macJcefJvmArgs)
+    if (isMac) jvmArgs(macAwtJvmArgs)
     useJUnit()
     jvmArgs("-Dfile.encoding=UTF-8", "-Dsun.jnu.encoding=UTF-8")
 }
@@ -240,8 +185,7 @@ compose.desktop {
     application {
         mainClass = "com.yunx.app.MainKt"
         if (isMac) {
-            // Required by JCEF's macOS window integration on JDK 16+.
-            jvmArgs += macJcefJvmArgs
+            jvmArgs += macAwtJvmArgs
         }
         nativeDistributions {
             targetFormats(if (isMac) TargetFormat.Dmg else TargetFormat.Exe)
@@ -270,8 +214,7 @@ compose.desktop {
     }
 }
 
-// Chromium reconstructs the Info.plist XML for dynamic signature validation.
-// jpackage's noncanonical XML must be normalized before the final local signature.
+// 规范化 jpackage 生成的 Info.plist，再重新做本地签名
 if (isMac) {
     tasks.matching { it.name == "createDistributable" }.configureEach {
         doLast {
@@ -283,10 +226,22 @@ if (isMac) {
     }
 }
 
+// 编译 macos/webkit/YunXWebView.m；放在 JNA 约定的资源目录下，运行时由 JNA 自动释放并加载
 if (isMac) {
-    tasks.named<ProcessResources>("processResources") {
-        from("libs/jcef-helper-macos-${if (isArm64) "arm64" else "x86_64"}.zip") {
-            rename { "jcef-helper-macos.zip" }
-        }
+    val webKitOut = layout.buildDirectory.dir("native/webkit")
+    val compileWebKitBridge by tasks.registering(Exec::class) {
+        val source = file("macos/webkit/YunXWebView.m")
+        val libraryDir = webKitOut.get().dir(if (isArm64) "darwin-aarch64" else "darwin-x86-64").asFile
+        inputs.file(source)
+        outputs.dir(webKitOut)
+        doFirst { libraryDir.mkdirs() }
+        commandLine(
+            "clang", "-dynamiclib", "-fobjc-arc", "-fvisibility=hidden", "-O2", "-Wall", "-Werror",
+            "-mmacosx-version-min=13.0", "-arch", if (isArm64) "arm64" else "x86_64",
+            "-framework", "Cocoa", "-framework", "WebKit",
+            "-install_name", "@rpath/libyunxwebview.dylib",
+            "-o", File(libraryDir, "libyunxwebview.dylib").path, source.path
+        )
     }
+    tasks.named<ProcessResources>("processResources") { from(compileWebKitBridge) }
 }

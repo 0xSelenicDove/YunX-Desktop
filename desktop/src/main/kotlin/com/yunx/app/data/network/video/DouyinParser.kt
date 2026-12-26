@@ -214,16 +214,19 @@ object DouyinParser : VideoParser {
     private suspend fun fetchViaWebView(link: DetectedVideoLink): WebPayload? {
         val type = pathType(link)
         val url = "https://www.douyin.com/$type/${link.id}"
-        val json = HeadlessWebView.loadAndExtract(
+        val readsPageState = HiddenPage.readsUntouchedPage && DouyinPageState.isWorkId(link.id)
+        val json = HiddenPage.loadAndExtract(
             url = url,
             userAgent = VideoHttp.UA_CHROME,
-            readyCheckJs = readyCheckJs(),
-            extractJs = EXTRACT_JS,
+            readyCheckJs = if (readsPageState) DouyinPageState.readyCheckJs(link.id) else readyCheckJs(),
+            extractJs = if (readsPageState) DouyinPageState.extractJs(link.id) else EXTRACT_JS,
             // 页面要在 WebView 里跑完 acrawler 挑战 → 重载 → 挂载 → 再自己发详情请求才拿到数据，
             // 实测视频页冷启动要 25s 上下，所以留足余量（比默认值大）
             timeoutMs = 40_000L,
             // 钩子必须在文档开始前挂上，才能拿到页面自己发出的详情响应（视频那条路要用）
-            extraDocumentStartJs = listOf(XHR_DETAIL_HOOK_JS)
+            extraDocumentStartJs = if (readsPageState) emptyList() else listOf(XHR_DETAIL_HOOK_JS),
+            // 抖音偶尔会把页面带到别的作品，这时要重新打开
+            isExpectedPage = { address -> address.contains(link.id) }
         ) ?: return null
         val obj = runCatching { JSONObject(json) }.getOrNull() ?: return null
         obj.optString("error").takeIf { it.isNotBlank() && it != "null" }?.let { err ->

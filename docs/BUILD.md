@@ -89,26 +89,25 @@ Get-ChildItem desktop\src\main\kotlin -Recurse -Filter *.kt | ForEach-Object {
 
 ```sh
 ./run.sh :desktop:run    # JVM 开发运行；签名校验应使用下方的 .app 构建验证
-./run.sh :desktop:test --tests '*MacWindowAccessTest' --tests '*MacHelperTest' --tests '*DbKeyStoreTest' --tests '*SecureAccountDaosTest'
+./run.sh :desktop:test --tests '*MacRuntimeTest' --tests '*DbKeyStoreTest' --tests '*SecureAccountDaosTest'
 # 打包需要受 jpackage 支持的发行版（例如 Eclipse Temurin 17），通过 JAVA_HOME 指定：
 JAVA_HOME=/path/to/temurin-17/Contents/Home ./run.sh :desktop:createDistributable
 open desktop/build/compose/binaries/main/app/YunX-Desktop.app
 ```
 
 本工作区可用的 Temurin 路径为 `.tmp/jdk-17.0.21+9/Contents/Home`。
-macOS 使用对应架构的 SQLite、JavaFX 和 JCEF 152 原生库。
-浏览器配置已由新版 Chromium 更新，不应再用旧版打开。
+macOS 使用对应架构的 SQLite 和 JavaFX 原生库。
 
-macOS 修复包含：
-- JCEF 文档要求的三个 AWT 模块访问参数，防止登录页 `IllegalAccessError` 导致界面冻结。
-- 从固定版本 sources jar 重编译 `CefClient`，移除 `onGotFocus` 中重复请求焦点的递归调用。
-- `.app` 构建后规范化 Info.plist 并重新做本地签名，通过 `codesign --verify --deep --strict`；Chromium 使用实际主应用 bundle。
-- 从同一 JCEF commit 重建 helper，在音频服务加载 Chromium 前设置 macOS daemon 状态，保留 sandbox 初始化代码。
-  ARM64 签名 helper 随源码放在 `desktop/libs/jcef-helper-macos-arm64.zip`；重建或在 Intel Mac 构建时运行 `desktop/macos/build-helper.sh`（需要 CMake、Xcode 命令行工具，首次下载 CEF SDK 较大）。
-  helper 在运行时验证签名，不注入动态库、不过滤日志、不跳过证书校验。
+内嵌浏览器是系统 WebKit，应用包不含 Chromium：
+- `desktop/macos/webkit/YunXWebView.m` 由构建任务 `compileWebKitBridge` 用 clang 编译（需要 Xcode 命令行工具），
+  打进 jar，运行时由 JNA 释放并加载，Kotlin 侧入口为 `ui/webkit/WebKitBridge.kt`。
+- 上游的 JCEF（Chromium）代码保留下来，便于合并上游改动，但只参与编译。引用 `org.cef` 的代码都放在单独的类里，
+  由 `BrowserEngine` / `HiddenPage` 决定用哪个引擎；`MacRuntimeTest` 会检查实际用到的类不依赖它。
+- 抖音会拒绝被脚本改动过的 WebKit 页面，所以 macOS 只读取页面自己显示的数据（`DouyinPageState.kt`）。
+- 网页登录态由系统保存在 `~/Library/WebKit/com.yunx.desktop`，不在应用的数据目录里。
 
-注意：上游 JCEF 的 `native/context.cpp` 原本就设置 `settings.no_sandbox = true`；本补丁未新增该设置，
-但不能将此构建描述为启用了 Chromium sandbox。macOS 本地签名也不是 Developer ID 公证发行签名。
+`.app` 构建后会规范化 Info.plist 并重新做本地签名，通过 `codesign --verify --deep --strict`；
+本地签名不是 Developer ID 公证发行签名。
 
 macOS 的“普通”档使用 IOPlatformUUID 派生密钥；“较为严格”档通过 Security.framework 的
 SecItem API 将随机凭证主密钥保存在当前用户的 Keychain，`credential.key` 只保存随机项目引用。

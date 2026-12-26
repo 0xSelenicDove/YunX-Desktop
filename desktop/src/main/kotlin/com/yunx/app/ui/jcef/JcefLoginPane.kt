@@ -37,30 +37,24 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.awt.SwingPanel
-import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.yunx.app.ui.SnackbarController
+import com.yunx.app.ui.browser.BrowserCookie
+import com.yunx.app.ui.browser.BrowserEngine
+import com.yunx.app.ui.browser.EmbeddedBrowserView
 import com.yunx.app.util.BrowserCookieImporter
 import com.yunx.app.util.Log
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
-import org.cef.CefClient
-import org.cef.browser.CefBrowser
-import org.cef.callback.CefCookieVisitor
-import org.cef.misc.BoolRef
-import org.cef.network.CefCookie
-import org.cef.network.CefCookieManager
-import java.awt.BorderLayout
-import javax.swing.JPanel
 
 private const val TAG = "YunX-JCEF-UI"
 
 /**
  * 内嵌浏览器登录面板（方案 B）：
- * - SwingPanel 嵌入真实 Chromium（JCEF），加载网盘登录页；
+ * - 嵌入真实浏览器（macOS 用系统 WebKit，其它系统用 JCEF），加载网盘登录页；
  * - 每 1.5 秒轮询全局 Cookie，检测到必需键后提示「已检测到登录态」，一键保存；
  * - 底部提供「自动导入浏览器 Cookie」（方案 A）与「手动粘贴」备选。
  *
@@ -81,47 +75,38 @@ fun JcefLoginPane(
     anyOfKeys: List<String> = emptyList()
 ) {
     val scope = rememberCoroutineScope()
-    val app = JcefHolder.app()
     var detectedCookie by remember { mutableStateOf<String?>(null) }
     var isSaving by remember { mutableStateOf(false) }
+    var importDialogOpen by remember { mutableStateOf(false) }
     var browserFailure by remember { mutableStateOf<String?>(null) }
 
     // 创建浏览器（Compose 桌面 UI 线程即 EDT，JCEF 要求在 EDT 上创建）
-    val browserHolder = remember {
-        if (app == null) {
+    val browser = remember {
+        try {
+            BrowserEngine.open(loginUrl)
+        } catch (t: Throwable) {
+            browserFailure = "内嵌浏览器启动失败：${t.message}"
+            Log.e(TAG, "create browser failed", t)
             null
-        } else {
-            try {
-                val client: CefClient = app.createClient()
-                val browser: CefBrowser = client.createBrowser(loginUrl, false, false)
-                // 不调用 createImmediately()：它会在画布尚未挂到窗口（尺寸为 0）时
-                // 强行创建原生浏览器窗口，首次绘制丢失 → 白屏直到手动缩放窗口。
-                // 交给 java-cef 在画布 addNotify（拿到真实尺寸）时自动创建，
-                // 登录页一显示画布即挂载，页面加载与 Cookie 检测仅延迟几毫秒。
-                BrowserHolder(client, browser)
-            } catch (t: Throwable) {
-                browserFailure = "内嵌浏览器启动失败：${t.message}"
-                Log.e(TAG, "create browser failed", t)
-                null
-            }
         }
     }
 
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { browserHolder?.browser?.close(true) }
-            runCatching { browserHolder?.client?.dispose() }
+            browser?.close()
         }
     }
 
     BackHandler(enabled = !isSaving) { onBack() }
 
     // 轮询 Cookie：检测必需键齐全后置为 detectedCookie
-    // （visitAllCookies 回调在 CEF IO 线程异步执行，需等待其完成再判断，见 collectCookies）
-    LaunchedEffect(browserHolder) {
-        if (browserHolder == null) return@LaunchedEffect
+    LaunchedEffect(browser) {
+        if (browser == null) return@LaunchedEffect
         while (true) {
-            val cookie = withContext(Dispatchers.IO) { collectCookies(domains, requiredKeys, anyOfKeys) }
+            val cookie = runCatching { BrowserEngine.cookies() }
+                .onFailure { if (it is CancellationException) throw it else Log.w(TAG, "读取 Cookie 失败：$it") }
+                .getOrNull()
+                ?.let { loginCookieHeader(it, domains, requiredKeys, anyOfKeys) }
             if (cookie != null) detectedCookie = cookie
             delay(1500)
         }
@@ -228,36 +213,8 @@ fun JcefLoginPane(
 
         // 内嵌浏览器区域
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            if (browserHolder != null) {
-                SwingPanel(
-                    factory = {
-                        // 强制画布尺寸与容器同步：Compose 侧尺寸变化时（窗口缩放/页面切换动画）
-                        // BorderLayout 不一定立即重新布局 JCEF 画布，偶发"浏览器不铺满/留白"。
-                        // 每次布局后校正画布边界，其内置 ComponentListener 会联动 CEF 原生窗口缩放。
-                        object : JPanel(BorderLayout()) {
-                            override fun doLayout() {
-                                super.doLayout()
-                                val canvas = browserHolder.browser.uiComponent
-                                if (canvas.width != width || canvas.height != height ||
-                                    canvas.x != 0 || canvas.y != 0
-                                ) {
-                                    canvas.setBounds(0, 0, width, height)
-                                }
-                            }
-                        }.apply {
-                            background = java.awt.Color.WHITE
-                            add(browserHolder.browser.uiComponent, BorderLayout.CENTER)
-                            addComponentListener(object : java.awt.event.ComponentAdapter() {
-                                override fun componentResized(e: java.awt.event.ComponentEvent) {
-                                    browserHolder.browser.uiComponent.setBounds(0, 0, width, height)
-                                }
-                            })
-                            javax.swing.SwingUtilities.invokeLater { validate() }
-                        }
-                    },
-                    modifier = Modifier.fillMaxSize(),
-                    background = Color.White
-                )
+            if (browser != null) {
+                EmbeddedBrowserView(browser, covered = importDialogOpen, Modifier.fillMaxSize())
             } else {
                 Box(
                     modifier = Modifier.fillMaxSize().padding(24.dp),
@@ -282,7 +239,8 @@ fun JcefLoginPane(
                 platform = platform,
                 onImported = onSave,
                 onSaved = onSaved,
-                modifier = Modifier.weight(1f)
+                modifier = Modifier.weight(1f),
+                onDialogVisibleChange = { importDialogOpen = it }
             )
             OutlinedButton(
                 onClick = onSwitchToPaste,
@@ -296,19 +254,6 @@ fun JcefLoginPane(
     }
 }
 
-private class BrowserHolder(val client: CefClient, val browser: CefBrowser)
-
-/**
- * 从全局 Cookie 管理器收集目标域 Cookie；必需键齐全时返回 "k=v; ..." 串。
- *
- * JCEF 的 visitAllCookies 是**异步**的：CefCookieVisitor.visit 回调在 CEF IO 线程执行，
- * visitAllCookies 返回时回调可能尚未开始/完成。因此调用后必须等待一小段窗口
- * 让回调把结果写入（线程安全收集容器），再判断必需键。
- *
- * 登录态判定：[requiredKeys] 全命中 OR [anyOfKeys] 任一命中即视为有效。
- * - requiredKeys 用于严格平台（如夸克：必须有 buser-u。
- * - anyOfKeys 用于双形态平台（如 139：客户端下发 Os_SSo_Sid，网页版仅下发 authorization）。
- */
 /**
  * 按 Cookie 名去重：同名只保留最后一次出现的值，保持各名称首次出现的顺序。
  *
@@ -325,40 +270,26 @@ internal fun mergeCookiesByName(pairs: List<Pair<String, String>>): List<Pair<St
     return merged.map { (name, value) -> name to value }
 }
 
-private fun collectCookies(
+/**
+ * 挑出 [domains] 下的 Cookie，已登录时返回 "k=v; ..." 串，否则返回 null。
+ *
+ * 登录态判定：[requiredKeys] 全命中 OR [anyOfKeys] 任一命中即视为有效。
+ * - requiredKeys 用于严格平台（如夸克）；
+ * - anyOfKeys 用于双形态平台（如 139：客户端下发 Os_SSo_Sid，网页版仅下发 authorization）。
+ */
+internal fun loginCookieHeader(
+    cookies: List<BrowserCookie>,
     domains: List<String>,
     requiredKeys: List<String>,
     anyOfKeys: List<String> = emptyList()
 ): String? {
-    return runCatching {
-        val manager = CefCookieManager.getGlobalManager()
-        val pairs = java.util.concurrent.ConcurrentLinkedQueue<Pair<String, String>>()
-        manager.visitAllCookies(object : CefCookieVisitor {
-            override fun visit(cookie: CefCookie, count: Int, total: Int, delete: BoolRef): Boolean {
-                val domain = cookie.domain ?: ""
-                if (domains.any { domain.contains(it) }) {
-                    pairs.add((cookie.name ?: "") to (cookie.value ?: ""))
-                }
-                return true
-            }
-        })
-        // 等待 IO 线程回调完成（CEF 遍历 Cookie 库很快，几百毫秒足够）
-        Thread.sleep(400)
-        val all = pairs.toList()
-        if (all.isNotEmpty()) {
-            val keyCounts = all.groupingBy { it.first }.eachCount()
-                .entries.joinToString(", ") { (name, count) -> if (count > 1) "$name×$count" else name }
-            Log.d(TAG, "cookies for $domains: ${all.size} (keys=$keyCounts)")
-        }
-        // 同名 Cookie 多份并存会使鉴权失败（issue #94）：按 name 去重后再拼接。
-        val deduped = mergeCookiesByName(all)
-        val names = deduped.map { it.first }.toSet()
-        // 必需键全命中 OR anyOfKeys 任一命中；anyOfKeys 为空时仅看 requiredKeys
-        val requiredOk = requiredKeys.all { names.contains(it) }
-        val anyOk = anyOfKeys.isNotEmpty() && anyOfKeys.any { names.contains(it) }
-        if (!requiredOk && !anyOk) return null
-        deduped.joinToString("; ") { "${it.first}=${it.second}" }
-    }.getOrNull()
+    val matching = cookies.filter { cookie -> domains.any { cookie.domain.contains(it) } }
+    // 同名 Cookie 多份并存会使鉴权失败（issue #94）：按 name 去重后再拼接。
+    val deduped = mergeCookiesByName(matching.map { it.name to it.value })
+    val names = deduped.map { it.first }.toSet()
+    val loggedIn = names.containsAll(requiredKeys) || anyOfKeys.any { it in names }
+    if (!loggedIn) return null
+    return deduped.joinToString("; ") { "${it.first}=${it.second}" }
 }
 
 /**
@@ -370,10 +301,12 @@ fun AutoImportCookieButton(
     platform: String,
     onImported: suspend (String) -> Boolean,
     onSaved: () -> Unit,
-    modifier: Modifier = Modifier
+    modifier: Modifier = Modifier,
+    onDialogVisibleChange: (Boolean) -> Unit = {}
 ) {
     val scope = rememberCoroutineScope()
     var show by remember { mutableStateOf(false) }
+    LaunchedEffect(show) { onDialogVisibleChange(show) }
     var scanning by remember { mutableStateOf(false) }
     var results by remember { mutableStateOf<List<BrowserCookieImporter.FoundCookies>>(emptyList()) }
     var errorMsg by remember { mutableStateOf<String?>(null) }

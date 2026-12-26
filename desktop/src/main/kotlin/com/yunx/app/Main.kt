@@ -15,9 +15,14 @@ import androidx.compose.ui.window.application
 import kotlinx.coroutines.launch
 import com.yunx.app.data.network.XunleiDeviceFingerprint
 import com.yunx.app.data.network.video.HeadlessWebView
+import com.yunx.app.data.network.video.HiddenPage
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.ui.MainScreen
+import com.yunx.app.ui.QuitRequest
+import com.yunx.app.ui.browser.BrowserEngine
 import com.yunx.app.ui.clipboard.ClipboardLinkController
 import com.yunx.app.ui.jcef.JcefHolder
+import com.yunx.app.ui.jcef.runJcefSmoke
 import com.yunx.app.ui.theme.ComposeEmptyActivityTheme
 import com.yunx.app.util.DarkMode
 import com.yunx.app.util.DesktopActions
@@ -124,22 +129,14 @@ fun main(args: Array<String>) {
     XunleiDeviceFingerprint.init()
 
     // 诊断模式：--jcef-smoke [url]，创建内嵌浏览器加载页面并输出 Cookie 统计后退出
-    if (args.contains("--jcef-smoke")) {
+    if (!MacKeychain.isMac && args.contains("--jcef-smoke")) {
         val url = args.firstOrNull { it.startsWith("http") } ?: "https://pan.quark.cn"
         runJcefSmoke(url)
         return
     }
 
-    // 启动优化：JCEF（内嵌 Chromium）初始化耗时数秒、首次运行解包 200MB 更久，
-    // 若在主线程同步初始化会阻塞窗口显示。Windows/Linux 下改为窗口显示后后台初始化
-    // （CEF 消息循环由 CefApp 内部 Swing Timer 在 AWT EDT 泵动，与初始化线程无关）。
-    // macOS 受 AppKit 主线程约束，保持阻塞式初始化。
-    val isMac = System.getProperty("os.name", "").lowercase().contains("mac")
-    if (isMac) {
-        // Initialize AWT/AppKit before CEF installs its native application hooks.
-        java.awt.Toolkit.getDefaultToolkit()
-        JcefHolder.initBlocking()
-    }
+    // macOS 的 ⌘Q / 应用菜单 / 程序坞「退出」走应用自己的退出流程
+    if (MacKeychain.isMac) QuitRequest.installSystemHandler()
 
     // 进程退出前：先把 WAL 落回主库（否则数据只留在 -wal 里，异常退出后可能整库丢失），
     // 再尽力释放 JCEF
@@ -153,8 +150,10 @@ fun main(args: Array<String>) {
             // ★ CEF 的约定：所有 browser 关闭之后才能 CefShutdown。过去直接 dispose CefApp，
             //   等于在隐藏浏览器还活着时强关，GPU / renderer 子进程会被硬杀 ——
             //   Windows 上就表现为「退出瞬间闪两个崩溃报告框」
-            runCatching { HeadlessWebView.closeQuietly() }
-            JcefHolder.disposeQuietly()
+            if (!MacKeychain.isMac) {
+                runCatching { HeadlessWebView.closeQuietly() }
+                JcefHolder.disposeQuietly()
+            }
         }
     )
 
@@ -174,7 +173,7 @@ fun main(args: Array<String>) {
         // macOS ⌘Q：窗口隐藏在托盘 / 最小化时不再重组，MainScreen 收不到退出请求，
         // 下载未完成时的确认弹窗也看不到 —— 先把窗口显示出来，再由 MainScreen 处理
         androidx.compose.runtime.LaunchedEffect(Unit) {
-            androidx.compose.runtime.snapshotFlow { JcefHolder.quitRequested }.collect { requested ->
+            androidx.compose.runtime.snapshotFlow { QuitRequest.isPending }.collect { requested ->
                 if (requested) DesktopActions.bringWindowToFront(mainWindow)
             }
         }
@@ -271,11 +270,11 @@ fun main(args: Array<String>) {
             }
             // 窗口出现后再后台启动 JCEF，登录页通过 browserReady 状态自动切换
             androidx.compose.runtime.LaunchedEffect(Unit) {
-                JcefHolder.initInBackground()
+                BrowserEngine.initInBackground()
                 // 预热抖音解析用的隐藏浏览器：实测单次解析耗时几乎全在 Chromium
                 // 冷启动与 acrawler 挑战上（诊断日志 1.8~9.4s），提前把浏览器与站点
                 // Cookie 热起来，用户真正粘贴链接时即可省掉这段冷启动。
-                HeadlessWebView.prewarm("https://www.douyin.com/")
+                HiddenPage.prewarm("https://www.douyin.com/")
             }
             // 启动淡入：窗口 displayable 后压 0 → 等内容就绪 → 渐入
             androidx.compose.runtime.LaunchedEffect(Unit) {
@@ -288,7 +287,7 @@ fun main(args: Array<String>) {
                 if (com.yunx.app.data.security.MacKeychain.isMac) {
                     TrayManager.installMac(
                         onShow = { DesktopActions.bringWindowToFront(mainWindow) },
-                        onQuit = { JcefHolder.requestQuit() }
+                        onQuit = { QuitRequest.request() }
                     )
                     return@LaunchedEffect
                 }
@@ -436,130 +435,3 @@ private fun isPointOnAnyScreen(x: Int, y: Int): Boolean = runCatching {
         .screenDevices
         .any { it.defaultConfiguration.bounds.contains(x, y) }
 }.getOrDefault(true)
-
-/**
- * 内嵌浏览器诊断冒烟：主线程初始化 JCEF → 创建浏览器加载页面 → 等待 20s → 输出 Cookie 统计。
- */
-private fun runJcefSmoke(url: String) {
-    println("SMOKE: init JCEF...")
-    JcefHolder.initBlocking()
-    val app = JcefHolder.app()
-    if (app == null) {
-        println("SMOKE: JCEF init FAILED")
-        return
-    }
-    println("SMOKE: creating browser for $url ...")
-    val client = app.createClient()
-    client.addLoadHandler(object : org.cef.handler.CefLoadHandler {
-        override fun onLoadingStateChange(
-            browser: org.cef.browser.CefBrowser,
-            isLoading: Boolean,
-            canGoBack: Boolean,
-            canGoForward: Boolean
-        ) {
-            println("SMOKE: loading=$isLoading url=${browser.url}")
-        }
-
-        override fun onLoadStart(
-            browser: org.cef.browser.CefBrowser,
-            frame: org.cef.browser.CefFrame,
-            transitionType: org.cef.network.CefRequest.TransitionType
-        ) {
-        }
-
-        override fun onLoadEnd(
-            browser: org.cef.browser.CefBrowser,
-            frame: org.cef.browser.CefFrame,
-            httpStatusCode: Int
-        ) {
-            println("SMOKE: loadEnd status=$httpStatusCode url=${frame.url}")
-        }
-
-        override fun onLoadError(
-            browser: org.cef.browser.CefBrowser,
-            frame: org.cef.browser.CefFrame,
-            errorCode: org.cef.handler.CefLoadHandler.ErrorCode,
-            errorText: String,
-            failedUrl: String
-        ) {
-            println("SMOKE: LOAD ERROR $errorCode $errorText $failedUrl")
-        }
-    })
-    val browser = client.createBrowser(url, false, false)
-    // JCEF 默认延迟到 UI 组件显示时才真正创建；冒烟无 UI，需立即创建
-    browser.createImmediately()
-    println("SMOKE: browser created, waiting 25s for page load...")
-    Thread.sleep(25000)
-
-    // 竞态实证：visitAllCookies 回调异步，0ms 立即读 vs 500ms 后读
-    val manager = org.cef.network.CefCookieManager.getGlobalManager()
-    fun readCookies(): List<String> {
-        val list = java.util.concurrent.ConcurrentLinkedQueue<String>()
-        manager.visitAllCookies(
-            object : org.cef.callback.CefCookieVisitor {
-                override fun visit(
-                    cookie: org.cef.network.CefCookie,
-                    count: Int,
-                    total: Int,
-                    delete: org.cef.misc.BoolRef
-                ): Boolean {
-                    list.add("${cookie.name}=${cookie.value}")
-                    return true
-                }
-            }
-        )
-        Thread.sleep(500)
-        return list.toList()
-    }
-    // 第一轮：visitAllCookies 返回后先不等待，立即取快照（用另一队列演示竞态）
-    val immediate = java.util.concurrent.ConcurrentLinkedQueue<String>()
-    manager.visitAllCookies(
-        object : org.cef.callback.CefCookieVisitor {
-            override fun visit(
-                cookie: org.cef.network.CefCookie,
-                count: Int,
-                total: Int,
-                delete: org.cef.misc.BoolRef
-            ): Boolean {
-                immediate.add("${cookie.name}=${cookie.value}")
-                return true
-            }
-        }
-    )
-    val immediateCount = immediate.size
-    // 等待回调完成后再取一遍
-    val waitedCount = readCookies().size
-    println("SMOKE: cookies read immediately(no wait)=$immediateCount, after 500ms=$waitedCount")
-    println("SMOKE: cookie samples=${readCookies().take(5)}")
-
-    // API 回环验证：写入测试 Cookie 再读取
-    val testCookie = org.cef.network.CefCookie(
-        "smoke.test", "roundtrip", ".quark.cn", "/",
-        true, false, null, null, false, null
-    )
-    runCatching { manager.setCookie("https://pan.quark.cn", testCookie) }
-    val counter = java.util.concurrent.atomic.AtomicInteger(0)
-    runCatching {
-        manager.visitAllCookies(
-            object : org.cef.callback.CefCookieVisitor {
-                override fun visit(
-                    cookie: org.cef.network.CefCookie,
-                    count: Int,
-                    total: Int,
-                    delete: org.cef.misc.BoolRef
-                ): Boolean {
-                    counter.incrementAndGet()
-                    if (cookie.name == "smoke.test") {
-                        println("SMOKE: roundtrip cookie value=${cookie.value}")
-                    }
-                    return true
-                }
-            }
-        )
-    }
-    Thread.sleep(500)
-    println("SMOKE: total cookies=${counter.get()}")
-    runCatching { browser.close(true) }
-    runCatching { client.dispose() }
-    println("SMOKE: done")
-}

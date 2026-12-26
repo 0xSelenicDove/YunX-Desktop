@@ -1,5 +1,6 @@
 package com.yunx.app.util
 
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.APP_IS_PREVIEW
 import com.yunx.app.APP_VERSION
 import com.yunx.app.AppContext
@@ -350,7 +351,7 @@ object DiagnosticLog {
                 java.awt.GraphicsEnvironment.getLocalGraphicsEnvironment().screenDevices.size
             }.getOrDefault(-1)
         )
-        appendLine(
+        if (MacKeychain.isMac) appendLine("内嵌浏览器=系统 WebKit") else appendLine(
             "CEF profile=${File(AppContext.cacheDir, "jcef").exists()} " +
                 "bundle=${File(AppContext.cacheDir, "jcef-bundle").exists()} " +
                 "运行标记=${File(AppContext.cacheDir, ".yunx-jcef-running").exists()}"

@@ -28,7 +28,7 @@ macOS 版以 `upstream` 为基础移植。移植上游改动时，请从 `macos-
 
 ## 开发环境
 
-需要 Apple 芯片的 Mac 和 JDK 17。
+需要 Apple 芯片的 Mac 和 JDK 17，以及 Xcode 命令行工具。
 
 ```sh
 ./run.sh :desktop:run     # 编译并启动
