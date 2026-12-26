@@ -129,4 +129,4 @@ SecItem API 将随机凭证主密钥保存在当前用户的 Keychain，`credent
 凭证使用现有的加密存储，过期后需重新登录（不保存 refresh token）。私有仓库下载直接请求 GitHub API，
 不经过镜像；凭证在请求时读取，不写入下载任务的 URL 或请求头。
 
-本 fork 已填入自己的 GitHub App `yunx-read-only-selenicdove`，目前只能安装到 App 所有者的账号。
+本 fork 已填入自己的 GitHub App `yunx-for-mac`。自行 fork 并发布时，请注册自己的 App 并替换这两个值。
