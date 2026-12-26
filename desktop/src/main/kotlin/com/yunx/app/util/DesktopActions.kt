@@ -2,8 +2,11 @@ package com.yunx.app.util
 
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.KnownFolders
+import com.sun.jna.platform.win32.Shell32
 import com.sun.jna.platform.win32.Shell32Util
 import com.sun.jna.platform.win32.WinReg
+import com.sun.jna.platform.win32.WinUser
+import com.yunx.app.data.security.MacKeychain
 import java.awt.FileDialog
 import java.awt.Frame
 import java.awt.Toolkit
@@ -19,6 +22,11 @@ import javax.swing.filechooser.FileSystemView
  * 替代 Android 的 ClipboardManager、Intent.ACTION_VIEW、SAF 选择器。
  */
 object DesktopActions {
+
+    private const val TAG = "YunX-DesktopActions"
+
+    /** macOS 自带的打开命令：`-R` 在访达中选中文件，直接给目录则打开该目录 */
+    private const val MAC_OPEN = "/usr/bin/open"
 
     /** FOLDERID_Downloads 的 GUID（注册表兜底读取时使用） */
     private const val DOWNLOADS_FOLDER_GUID = "{374DE290-123F-4565-9164-39C4925E467B}"
@@ -47,26 +55,53 @@ object DesktopActions {
         }.getOrDefault(false)
     }
 
-    /** 在资源管理器中显示文件（选中） */
+    /**
+     * 在资源管理器 / 访达中显示文件（选中）。
+     *
+     * Windows 走 ShellExecute，把 `/select,"<绝对路径>"` 作为**原始参数串**交给系统；
+     * 不能用 ProcessBuilder —— 它按自己的规则给参数加引号/转义，两种写法都会失效：
+     *   1. `/select,` 与路径拆成两个参数：路径里的**半角逗号**会被 Explorer 当成参数分隔符，
+     *      截断后的路径不存在，Explorer 就落到「主文件夹」等默认位置（本次修的 bug）；
+     *   2. 合成一个参数并自带引号：Java 又把引号转义成 `\"`，Explorer 解析不出路径，同样落回默认位置。
+     * ShellExecute 不做任何转义，逗号/空格/中文路径都能正确定位。
+     */
     fun revealFile(path: String): Boolean {
         val file = File(path)
         if (!file.exists()) return false
-        return runCatching {
-            val cmd = arrayOf("explorer.exe", "/select,", file.absolutePath)
-            ProcessBuilder(*cmd).start()
-            true
-        }.getOrDefault(false)
+        if (WindowsTitleBar.isWindows) {
+            // 返回 HINSTANCE：> 32 表示成功（<= 32 是错误码），失败再退回命令行方式
+            val ret = runCatching {
+                Shell32.INSTANCE.ShellExecute(
+                    null, "open", "explorer.exe",
+                    "/select,\"${file.absolutePath}\"", null, WinUser.SW_SHOWNORMAL
+                )
+            }.getOrNull()
+            if (ret != null && com.sun.jna.Pointer.nativeValue(ret.toPointer()) > 32L) return true
+        }
+        return launch(revealCommand(file))
     }
 
-    /** 在资源管理器中打开目录（不存在时先创建） */
+    /** 在资源管理器 / 访达中打开目录（不存在时先创建） */
     fun openDirectory(path: String): Boolean {
         val dir = File(path)
         if (!dir.isDirectory && !dir.mkdirs()) return false
-        return runCatching {
-            ProcessBuilder("explorer.exe", dir.absolutePath).start()
-            true
-        }.getOrDefault(false)
+        return launch(openDirectoryCommand(dir))
     }
+
+    /** 选中文件的命令行（Windows 下仅作 ShellExecute 失败后的兜底，见 [revealFile]） */
+    internal fun revealCommand(file: File, isMac: Boolean = MacKeychain.isMac): List<String> =
+        if (isMac) listOf(MAC_OPEN, "-R", file.absolutePath)
+        else listOf("explorer.exe", "/select,", file.absolutePath)
+
+    /** 打开目录的命令行 */
+    internal fun openDirectoryCommand(dir: File, isMac: Boolean = MacKeychain.isMac): List<String> =
+        if (isMac) listOf(MAC_OPEN, dir.absolutePath)
+        else listOf("explorer.exe", dir.absolutePath)
+
+    private fun launch(command: List<String>): Boolean =
+        runCatching { ProcessBuilder(command).start() }
+            .onFailure { Log.w(TAG, "启动 ${command.first()} 失败：${it.message}") }
+            .isSuccess
 
     /**
      * 把主窗口拉到前台（托盘「显示主窗口」、剪贴板弹窗点「打开」共用）。
@@ -106,6 +141,26 @@ object DesktopActions {
                 "cmd.exe", "/c",
                 "ping -n 3 127.0.0.1 >nul & start \"\" \"${exe.absolutePath}\""
             ).directory(exe.parentFile).start()
+            true
+        }.getOrDefault(false)
+    }
+
+    /** 当前系统是否支持 [shutdownComputer]；不支持时界面不显示「完成后关机」开关 */
+    val canShutdownComputer: Boolean get() = WindowsTitleBar.isWindows
+
+    /**
+     * 关闭计算机（「下载完成后关机」用）。
+     *
+     * 走系统 shutdown 命令：普通用户本地关机不需要管理员权限（SeShutdownPrivilege），
+     * 调用方无需提权。非 Windows 直接返回 false（本功能目前仅在桌面端 Windows 提供）。
+     *
+     * @param seconds 关机前延迟秒数（0 = 立即关机）；调用方负责在倒计时期间决定是否取消
+     * @return 是否成功发起
+     */
+    fun shutdownComputer(seconds: Int = 0): Boolean {
+        if (!canShutdownComputer) return false
+        return runCatching {
+            ProcessBuilder("shutdown", "/s", "/t", seconds.coerceAtLeast(0).toString()).start()
             true
         }.getOrDefault(false)
     }

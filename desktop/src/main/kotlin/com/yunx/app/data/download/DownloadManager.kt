@@ -70,10 +70,19 @@ data class DownloadStats(
      */
     val mergePercent: Int = -1,
     /** 实验性多线程直写：当前处于“提交前逐片校验”阶段（复用 [mergePercent] 表示百分比） */
-    val verifying: Boolean = false
+    val verifying: Boolean = false,
+    /**
+     * P2P（BT 磁力 / 种子 / ed2k）专属的连接概览，-1 = 不适用或未知（HTTP 任务恒为 -1）。
+     * 只在引擎同步循环里对 P2P 任务填充，UI 据此显示「种子 N · 连接 M」这类信息。
+     */
+    val seeds: Int = -1,       // 已连接的做种者数（BT 有，ed2k 无）
+    val peers: Int = -1,       // 当前活跃 peer 连接数
+    val totalPeers: Int = -1   // 已知 peer 总数
 )
 
 private const val TAG = "YunX-DL"
+
+private const val HEX_DIGITS = "0123456789ABCDEF"
 
 /**
  * 单个「在飞分片」的调试快照（下载调试页用）。
@@ -129,6 +138,15 @@ private const val RANGE_WORKERS_CAP = 8
 /** DASH 分轨多连接下载：单个 Range 分块的最小字节数（太小的轨切块没有收益） */
 private const val DASH_CHUNK_MIN = 2L * 1024 * 1024
 
+/**
+ * DASH 分轨的并发上限（视频轨 / 音轨各自）。
+ *
+ * 与 [RANGE_WORKERS_CAP] 分开：那条 8 的上限是为网盘 CDN 的 Range 阈值设置的；
+ * 视频 CDN（B 站）没有这个问题，反而是「单连接限速」—— 实测 PCDN 节点单连接只有几十 KB/s，
+ * 8 路合计只有几百 KB/s。这里放宽到 32（仍尊重用户按平台的线程数设置）。
+ */
+private const val DASH_WORKERS_CAP = 32
+
 /** DASH 分轨最多切成多少块（只防极端超大文件把队列撑爆） */
 private const val DASH_MAX_CHUNKS = 1024
 
@@ -170,6 +188,21 @@ private const val RANGE_IGNORED_TOLERANCE = 3
 private data class RetryRange(val start: Long, val end: Long, val file: File)
 
 /**
+ * 解析弹性块文件名 `seg_{start}_{end}.part` → 字节区间；文件名不合法返回 null。
+ *
+ * 弹性块的文件名即它覆盖的区间，续传时靠它判断哪些块已完成。这个解析散落在续传准备、
+ * 进度统计、失败重试、合并排序等多处，统一在这里，改命名规则时只改这一处。
+ */
+private fun parseSegRange(file: File): LongRange? {
+    val name = file.name
+    if (!name.startsWith("seg_") || !name.endsWith(".part")) return null
+    val body = name.removePrefix("seg_").removeSuffix(".part")
+    val s = body.substringBefore('_').toLongOrNull() ?: return null
+    val e = body.substringAfter('_').toLongOrNull() ?: return null
+    return s..e
+}
+
+/**
  * 弹性区动态分片分配器（IDM 式）。
  * 核心矛盾：块太大会让尾部只剩少数几个大块 → 空闲线程空转（"最后一点特别慢"）；
  * 块太小会产生海量 Range 请求 → 拖慢快连接。故不再用固定块，改为**实时速度自适应 + 尾部收缩**：
@@ -178,15 +211,23 @@ private data class RetryRange(val start: Long, val end: Long, val file: File)
  * - 稳定后块 ≈ 单 worker 下载 TARGET_SECONDS 秒的量：快则大块（省 Range 开销），慢则小块（充分并行摊平拖尾）；
  * - 尾部收缩：剩余字节 <= workers*块 时，把块压到 remaining/workers，让全部连接并行冲完最后一段，
  *   彻底消除"其他分片下完、只剩最后一个线程慢慢爬"的拖尾塌缩。
+ *
+ * 续传：[completedRanges] 是磁盘上已完整的弹性块区间，可能乱序完成（有空缺）。分配时跳过这些
+ * 区间，并把新块截断在下一个已完成区间的起点之前，因此绝不会重复下载或覆盖已完成的字节。
+ * 注意：被跳过的已完成块不登记分片摘要，因而不参与合并时的逐片 SHA-256 校验 ——
+ * 重读全部已完成区间代价过大，这部分只以「文件长度 = 区间长度」把关。
  */
-private class ElasticAllocator(
+internal class ElasticAllocator(
     private val total: Long,
     private val elasticStart: Long,
     private val workers: Int,
-    private val chunkSize: Long
+    private val chunkSize: Long,
+    completedRanges: List<LongRange> = emptyList()
 ) {
     private val lock = Any()
     private var nextStart = elasticStart
+    private val completed = completedRanges.sortedBy { it.first }
+    private var completedIndex = 0
 
     /** 最近实测总速度（字节/秒），由外部实时注入；<=0 表示尚未探测到 */
     @Volatile
@@ -194,8 +235,16 @@ private class ElasticAllocator(
 
     /** 领取下一个弹性块（按字节顺序；块大小随速度与剩余量动态收缩） */
     fun take(): LongRange? = synchronized(lock) {
+        // 完整块可能乱序完成；跨过所有已完成区间，而不只是连续前缀。
+        while (completedIndex < completed.size) {
+            val range = completed[completedIndex]
+            if (range.first > nextStart) break
+            nextStart = maxOf(nextStart, range.last + 1)
+            completedIndex++
+        }
         if (nextStart >= total) return null
-        val remaining = total - nextStart
+        val gapEnd = completed.getOrNull(completedIndex)?.first ?: total
+        val remaining = gapEnd - nextStart
         val base = baseBlockSize()
         // ★ 尾部收缩：剩余不足 workers 个整块时，均分到约 workers 份，让全部连接忙到最后；
         //   下限 MIN_TAIL_BLOCK（不碎成海量请求），上限 base（块不会越滚越大）。
@@ -206,7 +255,7 @@ private class ElasticAllocator(
             base
         }
         val s = nextStart
-        val e = minOf(s + block - 1, total - 1)
+        val e = minOf(s + block - 1, gapEnd - 1)
         nextStart = e + 1
         s..e
     }
@@ -217,11 +266,6 @@ private class ElasticAllocator(
         val perWorker = (recentSpeedBps / w).coerceAtLeast(0L)
         if (perWorker <= 0L) return chunkSize.coerceIn(MIN_ELASTIC_BLOCK, MAX_ELASTIC_BLOCK)
         return (perWorker * TARGET_SECONDS).coerceIn(MIN_ELASTIC_BLOCK, MAX_ELASTIC_BLOCK)
-    }
-
-    /** 断点续传：跳过已下载前缀（nextStart 只前进） */
-    fun skipTo(start: Long) = synchronized(lock) {
-        if (start > nextStart) nextStart = start
     }
 
     companion object {
@@ -730,18 +774,21 @@ class DownloadManager(
         mergeAudioHeaders: Map<String, String> = emptyMap(),
         /** 动图资源地址（Motion Photo 合成用）；空串 = 普通静图，见 [motionPhotoDownload] */
         motionUrl: String = "",
+        /** 本任务的下载线程数覆盖（浏览器插件按用户弹窗选择传入）；0 = 跟随平台的线程数设置 */
+        threads: Int = 0,
         /** 下载成功完成后的清理回调（如删除网盘临时转存文件）；失败/取消不触发。
          * 注意：必须是最后一个参数（调用点有大量尾随 lambda 用法，放它之后会编译失败）。 */
         onComplete: suspend () -> Unit = {}
     ): Long {
-        // 磁力链接只能交给 Gopeed 引擎（见 magnetBlockReason）；平台标识同时落库，便于事后区分
-        val isMagnet = MagnetLink.isMagnet(url)
-        val taskPlatform = if (isMagnet) DownloadPlatform.MAGNET else platform
+        // P2P 资源（磁力 / ed2k / 本地 .torrent 种子文件）只能交给 Gopeed 引擎（见 p2pBlockReason）；
+        // 平台标识同时落库，便于事后区分（ed2k 单列，磁力与种子文件同记 MAGNET）
+        val isP2P = P2PLink.matches(url)
+        val taskPlatform = if (isP2P) P2PLink.platformFor(url) else platform
         // 文件名兜底：空白时从 URL 推导，避免保存时变成时间戳。
-        // 磁力链接走 dn= 里自带的显示名（元数据到手后再换成真正的种子名，见 completeEngineTask）
+        // P2P 走链接/种子文件自带的显示名（元数据到手后再换成真正的资源名，见 completeEngineTask）
         val safeName = fileName.ifBlank {
-            if (isMagnet) {
-                MagnetLink.displayName(url)
+            if (isP2P) {
+                P2PLink.displayName(url).ifBlank { "P2P_${System.currentTimeMillis()}" }
             } else {
                 url.substringAfterLast('/').substringBefore('?')
                     .ifBlank { "download_${System.currentTimeMillis()}" }
@@ -768,7 +815,8 @@ class DownloadManager(
                         } else {
                             encodeHeaders(mergeAudioHeaders, "download.mergeAudioHeaders")
                         },
-                        motionUrl = motionUrl.trim()
+                        motionUrl = motionUrl.trim(),
+                        threads = threads.coerceAtLeast(0)
                     )
                 )
             }
@@ -801,11 +849,12 @@ class DownloadManager(
         if (size > 0) taskSizes[id] = size
         if (fallbackUrl.isNotBlank()) taskFallbackUrls[id] = fallbackUrl
         taskCallbacks[id] = onComplete
-        // 磁力但引擎不可用：立刻落一条**带原因的失败任务**并结束。若照常走内置下载器，
-        // 它会把 magnet: 当普通 URL 发 HTTP 请求，最后抛一个和「该去导入内核」毫无关系的协议错误。
-        val blocked = magnetBlockReason(isMagnet)
+        // P2P（磁力 / ed2k / BT 种子文件）但引擎不可用：立刻落一条**带原因的失败任务**并结束。
+        // 若照常走内置下载器，它会把 magnet: 当普通 URL 发 HTTP 请求，最后抛一个和「该去导入内核」
+        // 毫无关系的协议错误。
+        val blocked = p2pBlockReason(isP2P)
         if (blocked != null) {
-            Log.w(TAG, "磁力任务被拦下：id=$id 原因=$blocked")
+            Log.w(TAG, "P2P 任务被拦下：id=$id 原因=$blocked")
             DownloadDebugLog.record(id, "拦截失败", blocked)
             taskCallbacks.remove(id)
             // 不会有下载协程来消费这几份内存数据了，直接清掉
@@ -831,18 +880,19 @@ class DownloadManager(
     }
 
     /**
-     * 磁力链接是否可下：返回 null = 可以（交给引擎），否则是给用户看的拦截原因。
+     * P2P 资源（磁力 / ed2k / BT 种子文件）是否可下：返回 null = 可以（交给引擎），否则是给用户看的拦截原因。
      *
-     * 磁力（BT）只有 Gopeed 内核里有实现（内核注册了 hls/http/bt/ed2k 四个协议），内置分片下载器
-     * 是纯 HTTP Range 实现，喂它 magnet: 只会得到没意义的报错 —— 所以这里宁可拦住并说清楚要做什么。
+     * 这几类协议只有 Gopeed 内核里有实现（内核注册了 hls/http/bt/ed2k 四个协议），内置分片下载器
+     * 是纯 HTTP Range 实现，喂它 magnet:/ed2k:/本地种子路径只会得到没意义的报错 —— 所以这里宁可
+     * 拦住并说清楚要做什么。
      */
-    private fun magnetBlockReason(isMagnet: Boolean): String? {
-        if (!isMagnet) return null
+    private fun p2pBlockReason(isP2P: Boolean): String? {
+        if (!isP2P) return null
         if (!GopeedEngine.isInstalled()) {
-            return "磁力下载需要先在「设置 → 下载 → 下载引擎」里导入 Gopeed 内核"
+            return "磁力 / ed2k / BT 种子下载需要先在「设置 → 下载 → 下载引擎」里导入 Gopeed 内核"
         }
         if (!engineEnabledProvider()) {
-            return "磁力下载需要先在「设置 → 下载 → 下载引擎」里把下载引擎切换为 Gopeed"
+            return "磁力 / ed2k / BT 种子下载需要先在「设置 → 下载 → 下载引擎」里把下载引擎切换为 Gopeed"
         }
         return null
     }
@@ -850,13 +900,14 @@ class DownloadManager(
     /**
      * 重新下载：用原直链新建任务（任务卡右键菜单「重新下载」）。
      * 先做 Range 探测校验直链有效性：403/404/网络错误视为直链已过期，返回 false 由 UI 提示。
-     * 磁力链接跳过探测——getTotalSize 是 HTTP Range 探测，喂它 magnet: 必然失败，
-     * 会让「重新下载」永远提示直链失效；磁力直接重新入队，引擎不可用时由 enqueue 的拦截说明原因。
+     * P2P 资源（磁力 / ed2k / 本地种子文件）跳过探测——getTotalSize 是 HTTP Range 探测，喂它
+     * magnet:/ed2k: 必然失败，会让「重新下载」永远提示直链失效；直接重新入队，引擎不可用时由
+     * enqueue 的拦截说明原因。
      */
     suspend fun redownload(id: Long): Boolean {
         val task = dao.get(id) ?: return false
         val headers = loadPersistedHeaders(id)
-        if (!MagnetLink.isMagnet(task.url)) {
+        if (!P2PLink.matches(task.url)) {
             val valid = runCatching { downloader.getTotalSize(task.url, headers) != null }.getOrDefault(false)
             if (!valid) return false
         }
@@ -918,7 +969,16 @@ class DownloadManager(
                             loadPersistedHeaders(id)
                         }
                         if (restoredHeaders.isNotEmpty()) taskHeaders[id] = restoredHeaders
-                        runTaskWithRetry(id, restoredHeaders)
+                        // ★ 执行器路由：内置分片下载器只认 http/https，喂它 ed2k:// / magnet: 必然抛
+                        //   OkHttp 的 "Expected URL scheme 'http' or 'https' but was 'ed2k'"。
+                        //   engineTaskIds 是内存态（进程重启 / 引擎任务结束后会丢），所以这里必须回查
+                        //   DB 里持久化的 engineTaskId 与任务 URL：P2P（磁力 / ed2k / 种子）一律回引擎。
+                        val task = dao.get(id)
+                        if (task != null && (P2PLink.matches(task.url) || task.engineTaskId.isNotBlank())) {
+                            dispatchEngineResume(task, restoredHeaders)
+                        } else {
+                            runTaskWithRetry(id, restoredHeaders)
+                        }
                     }
                 } catch (e: CancellationException) {
                     // 主动暂停/删除：part 文件保留（或由 remove 清理）；状态已由调用方设置
@@ -1159,6 +1219,10 @@ class DownloadManager(
     private fun effectiveSaveDir(task: DownloadTaskEntity): String? =
         task.saveDir.takeIf { it.isNotBlank() } ?: saveDirProvider()
 
+    /** 任务实际使用的分片线程数：任务级覆盖优先（浏览器插件弹窗选择），0 = 跟随平台设置 */
+    private fun threadsFor(task: DownloadTaskEntity): Int =
+        if (task.threads > 0) task.threads else threadProvider(task.platform)
+
     /** 新建引擎任务（enqueue 的引擎分流入口） */
     private suspend fun startViaEngine(
         id: Long,
@@ -1180,9 +1244,14 @@ class DownloadManager(
         // 用户自选目录可能尚未创建；引擎不会替我们建，先建好
         runCatching { destDir.mkdirs() }
         val name = safe?.fileName ?: fileName
-        // 磁力（BT）在引擎解析出元数据前没有名字：交给引擎自己命名（真实种子名稍后写回本地记录）；
-        // 连接数是 http 协议的分片并发参数，BT 不吃
-        val isMagnet = platform == DownloadPlatform.MAGNET
+        // BT（磁力 / .torrent）与 ed2k 是两套不同的 P2P 协议，请求体形状也不一样：
+        // - BT：解析出元数据前没有名字（交给引擎自己命名），且必须下发 tracker 列表找 peer；
+        //       连接数是 http 协议的分片并发参数，BT 不吃。
+        // - ed2k：**链接里已自带文件名**，照常下发 name；它**不认 BT tracker** ——
+        //       把 BT tracker 当 req.extra.trackers 下发给 ed2k 任务会让引擎建任务/执行直接失败
+        //       （曾导致「ed2k 之前能下、现在失败」的回归）。
+        val isBt = platform == DownloadPlatform.MAGNET
+        val isP2P = isBt || platform == DownloadPlatform.ED2K
         val engineId = try {
             withContext(Dispatchers.IO) {
                 GopeedEngine.start(base)
@@ -1195,11 +1264,18 @@ class DownloadManager(
                 GopeedEngine.createTask(
                     url = url,
                     saveDir = destDir.absolutePath,
-                    fileName = if (isMagnet) "" else name,
+                    // 只有 BT 在元数据到手前没有名字；ed2k 用链接自带的文件名
+                    fileName = if (isBt) "" else name,
                     headers = headers,
-                    // 分片并发沿用按平台的线程数设置（映射到引擎的 extra.connections）
-                    connections = if (isMagnet) 0 else threadProvider(platform),
-                    label = id.toString()
+                    // 分片并发沿用按平台的线程数设置（映射到引擎的 extra.connections）；BT/ed2k 不吃
+                    connections = if (isP2P) 0 else threadProvider(platform),
+                    label = id.toString(),
+                    // 仅 BT 下发 tracker 列表（与全局 customTrackers 双保险）；ed2k 不下发
+                    trackers = if (isBt) {
+                        com.yunx.app.data.prefs.SettingsRepository().resolvedBtTrackers()
+                    } else {
+                        emptyList()
+                    }
                 )
             }
         } catch (e: Exception) {
@@ -1220,7 +1296,7 @@ class DownloadManager(
             summary = "engineId=$engineId platform=$platform name=$name"
         )
         Log.i(TAG, "startViaEngine: id=$id engineId=$engineId dest=${engineDestPaths[id]}")
-        DownloadDebugLog.record(id, "引擎任务创建", "engineId=$engineId 平台=$platform 连接数=${if (isMagnet) 0 else threadProvider(platform)}")
+        DownloadDebugLog.record(id, "引擎任务创建", "engineId=$engineId 平台=$platform 连接数=${if (isP2P) 0 else threadProvider(platform)}")
     }
 
     /** 转发暂停给引擎 */
@@ -1231,6 +1307,90 @@ class DownloadManager(
             dao.updateStatus(id, DownloadTaskEntity.STATUS_PAUSED)
             finishEngineTask(id)
         }
+    }
+
+    /**
+     * 「继续 / 恢复」时的执行器路由（修复 ed2k 等 P2P 任务被内置下载器执行的回归）。
+     *
+     * 背景：内置分片下载器是纯 HTTP Range 实现，OkHttp 的 `Request.Builder.url(String)` 只认
+     * http/https —— 喂它 `ed2k://` / `magnet:` 会直接抛
+     * `Expected URL scheme 'http' or 'https' but was 'ed2k'` 而失败。而 [start] 顶部的引擎判断
+     * 只看内存 [engineTaskIds]，进程重启或引擎任务结束后它会丢，于是 P2P 任务就落进了内置下载器。
+     * 这里改为回查数据库里持久化的 `engineTaskId` 与任务 URL 重新判定：
+     * - 纯 HTTP 且从未走过引擎 → 内置下载器；
+     * - P2P（磁力 / ed2k / 种子）或已有引擎任务 → 一律回引擎（存在则转发继续，否则重建）。
+     */
+    private suspend fun dispatchEngineResume(task: DownloadTaskEntity, headers: Map<String, String>) {
+        val id = task.id
+        val isP2P = P2PLink.matches(task.url)
+        // 纯 HTTP 且从未交给过引擎：内置下载器即可
+        if (!isP2P && task.engineTaskId.isBlank()) {
+            runTaskWithRetry(id, headers)
+            return
+        }
+        // 引擎不可用：P2P 任务没有退路（内置下载器无法执行），按统一文案落失败；HTTP 任务回退内置
+        if (!GopeedEngine.isInstalled() || !engineEnabledProvider()) {
+            if (isP2P) {
+                val reason = p2pBlockReason(true) ?: "下载引擎不可用"
+                dao.updateStatus(id, DownloadTaskEntity.STATUS_FAILED)
+                dao.updateError(id, reason)
+                DownloadDebugLog.record(id, "失败", reason)
+            } else {
+                runTaskWithRetry(id, headers)
+            }
+            return
+        }
+        // 已有引擎任务：引擎里仍在（且不是错误态）就转发「继续」，否则按 P2P 重建
+        val engineId = task.engineTaskId
+        if (engineId.isNotBlank()) {
+            // ★ 引擎是「按需启动」的：点「继续」时它通常没在跑，此时查任务状态会因连不上而抛异常，
+            //   被下面误判成「任务不存在」→ 白白重建一个（丢进度，引擎里还留下重复任务）。
+            //   所以先按需把引擎拉起来，再问任务状态。
+            if (GopeedEngine.state.value != GopeedEngine.State.RUNNING) {
+                val started = runCatching {
+                    withContext(Dispatchers.IO) { GopeedEngine.start(engineBaseDir(effectiveSaveDir(task))) }
+                }.isSuccess
+                if (started) {
+                    // 引擎刚拉起：清掉配置签名缓存，让同步循环把并发/连接数/代理重新下发一次
+                    lastEngineConfigKey = null
+                    ensureEngineSync()
+                } else {
+                    Log.w(TAG, "dispatchEngineResume: 引擎启动失败，无法确认任务 $engineId 是否仍存在")
+                }
+            }
+            val existing = runCatching {
+                withContext(Dispatchers.IO) { GopeedEngine.taskStatus(engineId) }
+            }.getOrNull()
+            if (existing != null && existing.status != GopeedEngine.TaskStatus.ERROR) {
+                val ok = runCatching {
+                    withContext(Dispatchers.IO) { GopeedEngine.continueTask(engineId) }
+                }.isSuccess
+                if (ok) {
+                    engineTaskIds[id] = engineId
+                    engineDestPaths.putIfAbsent(
+                        id,
+                        File(engineBaseDir(effectiveSaveDir(task)), task.fileName).absolutePath
+                    )
+                    taskStartTimes[id] = System.currentTimeMillis()
+                    dao.updateStatus(id, DownloadTaskEntity.STATUS_DOWNLOADING)
+                    DownloadDebugLog.record(id, "引擎继续", "engineId=$engineId")
+                    beginEngineTask(id)
+                    return
+                }
+                Log.w(TAG, "dispatchEngineResume: 引擎任务 $engineId 继续失败，改为重建")
+            } else {
+                Log.w(TAG, "dispatchEngineResume: 引擎任务 $engineId 不存在或已失败，改为重建")
+            }
+        }
+        // 没有可用引擎任务（从未建过 / 已丢失 / 已失败）：按 P2P 重新建一个
+        startViaEngine(
+            id = id,
+            url = task.url,
+            fileName = task.fileName,
+            headers = headers,
+            platform = if (isP2P) P2PLink.platformFor(task.url) else task.platform,
+            saveDirOverride = task.saveDir
+        )
     }
 
     /** 转发继续给引擎 */
@@ -1311,13 +1471,22 @@ class DownloadManager(
                 when (view.status) {
                     GopeedEngine.TaskStatus.DONE -> completeEngineTask(task, view)
                     GopeedEngine.TaskStatus.ERROR -> {
+                        // 追问引擎的真实失败原因（Task.error / 原始 JSON）：引擎日志不记任务级错误，
+                        // 不取一次的话界面和日志里只剩「Gopeed 引擎下载失败」，完全无法排查。
+                        val detail = runCatching {
+                            withContext(Dispatchers.IO) { GopeedEngine.taskError(task.engineTaskId) }
+                        }.getOrNull()
+                        val reason = detail?.takeIf { it.isNotBlank() }
+                            ?.let { "Gopeed 引擎下载失败：$it" }
+                            ?: "Gopeed 引擎下载失败"
+                        Log.w(TAG, "引擎任务失败：task=${task.id} engineId=${task.engineTaskId} 详情=$reason")
                         DiagnosticLog.error(
                             DiagnosticLog.DOWNLOAD, "engine_task_failed", code = "ENGINE_ERROR",
-                            summary = "task=${task.id} engineId=${task.engineTaskId} name=${task.fileName}"
+                            summary = "task=${task.id} engineId=${task.engineTaskId} name=${task.fileName} reason=$reason"
                         )
                         dao.updateStatus(task.id, DownloadTaskEntity.STATUS_FAILED)
-                        dao.updateError(task.id, "Gopeed 引擎下载失败")
-                        DownloadDebugLog.record(task.id, "失败", "Gopeed 引擎下载失败 engineId=${task.engineTaskId}")
+                        dao.updateError(task.id, reason)
+                        DownloadDebugLog.record(task.id, "失败", reason)
                         finishEngineTask(task.id)
                     }
                     GopeedEngine.TaskStatus.PAUSE -> {
@@ -1355,11 +1524,24 @@ class DownloadManager(
                         val realConnections = runCatching {
                             withContext(Dispatchers.IO) { GopeedEngine.taskConnections(engineId) }
                         }.getOrNull()
+                        // P2P（磁力 / 种子 / ed2k）任务补一份 peer 概览，UI 用它显示「种子 N · 连接 M」
+                        val peerInfo = if (task.platform == DownloadPlatform.MAGNET ||
+                            task.platform == DownloadPlatform.ED2K
+                        ) {
+                            runCatching {
+                                withContext(Dispatchers.IO) { GopeedEngine.taskPeerInfo(engineId) }
+                            }.getOrNull()
+                        } else {
+                            null
+                        }
                         _stats.update {
                             it + (task.id to DownloadStats(
                                 speed = view.speed,
                                 remainMillis = remain,
-                                chunkCount = realConnections ?: threadProvider(task.platform)
+                                chunkCount = realConnections ?: threadsFor(task),
+                                seeds = peerInfo?.seeds ?: -1,
+                                peers = peerInfo?.peers ?: -1,
+                                totalPeers = peerInfo?.total ?: -1
                             ))
                         }
                         notifyProgress(task.id, task.fileName, view.downloaded, view.total)
@@ -1397,8 +1579,8 @@ class DownloadManager(
             size = total,
             summary = "path=$savedPath 文件数=${detail?.fileCount ?: -1} 目录=${detail?.folder ?: false}"
         )
-        if (task.platform == DownloadPlatform.MAGNET) {
-            // 磁力：把界面上占位的显示名换成真正的种子名（失败只记日志，不影响已完成状态）
+        if (task.platform == DownloadPlatform.MAGNET || task.platform == DownloadPlatform.ED2K) {
+            // P2P（磁力 / ed2k / 种子文件）：把界面上占位的显示名换成真正的资源名（失败只记日志，不影响已完成状态）
             if (realName != task.fileName) {
                 runCatching { dao.updateFileName(task.id, realName) }
                     .onFailure { Log.w(TAG, "回写种子名失败：id=${task.id} ${it.message}") }
@@ -1439,7 +1621,7 @@ class DownloadManager(
         var fixed = 0
         for (task in tasks) {
             if (task.engineTaskId.isBlank()) continue
-            if (task.platform == DownloadPlatform.MAGNET) continue
+            if (task.platform == DownloadPlatform.MAGNET || task.platform == DownloadPlatform.ED2K) continue
             if (task.status != DownloadTaskEntity.STATUS_COMPLETED) continue
             if (task.fileName.contains('/')) continue
             if (task.savePath.isBlank()) continue
@@ -1481,12 +1663,41 @@ class DownloadManager(
 
     // ---------- 内部实现 ----------
 
+    /**
+     * HTTP 头值只允许可见 ASCII（0x20..0x7E），OkHttp 的 Headers 校验遇到中文等非 ASCII 字符会直接抛
+     * IllegalArgumentException（"Unexpected char 0x4e2d ... in Cookie value"）。浏览器插件把页面 Cookie
+     * 原样带回时可能含未按 RFC 6265 编码的非 ASCII，这里按 UTF-8 百分号编码后再用，信息不丢失且能通过校验。
+     */
+    private fun sanitizeHeaderValue(value: String): String {
+        if (value.all { it.code in 0x20..0x7E }) return value
+        val sb = StringBuilder(value.length + 16)
+        var i = 0
+        while (i < value.length) {
+            val cp = value.codePointAt(i)
+            if (cp in 0x20..0x7E) {
+                sb.append(cp.toChar())
+            } else {
+                String(Character.toChars(cp)).toByteArray(Charsets.UTF_8).forEach { b ->
+                    val v = b.toInt() and 0xFF
+                    sb.append('%').append(HEX_DIGITS[v shr 4]).append(HEX_DIGITS[v and 0xF])
+                }
+            }
+            i += Character.charCount(cp)
+        }
+        return sb.toString()
+    }
+
+    private fun sanitizeHeaders(headers: Map<String, String>): Map<String, String> =
+        if (headers.isEmpty()) headers else headers.mapValues { (_, v) -> sanitizeHeaderValue(v) }
+
     /** 请求头落库：整体按 [key] 加密（下载主链用 `download.requestHeaders`，DASH 音轨用 `download.mergeAudioHeaders`） */
     private fun encodeHeaders(
         headers: Map<String, String>,
         key: String = "download.requestHeaders"
     ): String {
-        val json = JSONObject().apply { headers.forEach { (name, value) -> put(name, value) } }.toString()
+        val json = JSONObject().apply {
+            sanitizeHeaders(headers).forEach { (name, value) -> put(name, value) }
+        }.toString()
         return credentialCipher.encrypt(json, key)
     }
 
@@ -1504,7 +1715,9 @@ class DownloadManager(
                     put("url", source.url)
                     put(
                         "headers",
-                        JSONObject().apply { source.headers.forEach { (name, value) -> put(name, value) } }
+                        JSONObject().apply {
+                            sanitizeHeaders(source.headers).forEach { (name, value) -> put(name, value) }
+                        }
                     )
                 }
             )
@@ -1529,7 +1742,9 @@ class DownloadManager(
                     if (url.isBlank()) continue
                     val headersJson = obj.optJSONObject("headers")
                     val headers = buildMap {
-                        headersJson?.keys()?.forEach { name -> put(name, headersJson.getString(name)) }
+                        headersJson?.keys()?.forEach { name ->
+                            put(name, sanitizeHeaderValue(headersJson.getString(name)))
+                        }
                     }
                     add(DownloadSource(url, headers))
                 }
@@ -1547,7 +1762,7 @@ class DownloadManager(
             val jsonText = credentialCipher.decrypt(stored, "download.requestHeaders")
             val json = JSONObject(jsonText)
             buildMap {
-                json.keys().forEach { name -> put(name, json.getString(name)) }
+                json.keys().forEach { name -> put(name, sanitizeHeaderValue(json.getString(name))) }
             }.also {
                 if (!credentialCipher.isEncrypted(stored)) {
                     dao.updateRequestHeaders(id, encodeHeaders(it))
@@ -1572,7 +1787,9 @@ class DownloadManager(
         if (stored.isBlank()) return emptyMap()
         return runCatching {
             val json = JSONObject(credentialCipher.decrypt(stored, "download.mergeAudioHeaders"))
-            buildMap { json.keys().forEach { name -> put(name, json.getString(name)) } }
+            buildMap {
+                json.keys().forEach { name -> put(name, sanitizeHeaderValue(json.getString(name))) }
+            }
         }.getOrElse {
             Log.w(TAG, "loadPersistedMergeAudioHeaders: 解密失败，本次音轨不带请求头：${it.message}")
             emptyMap()
@@ -1694,7 +1911,7 @@ class DownloadManager(
             ?: taskSizes[id]?.takeIf { it > 0 }
         // 实验性直写：优先按任务已记录的模式恢复；新任务再按开关 + 线程数选择。
         // 已存在的直写临时文件是上次暂停/失败留下的，不能因为用户后来关掉开关就丢掉。
-        val threadCountForMode = threadProvider(task.platform).coerceAtLeast(1)
+        val threadCountForMode = threadsFor(task).coerceAtLeast(1)
         if (task.directPart.isNotBlank() &&
             (task.directMode !in 1..2 || !File(task.directPart).isFile)
         ) {
@@ -1814,7 +2031,7 @@ class DownloadManager(
         // 取到大小后再次检查取消（暂停可能发生在 getTotalSize 期间）
         if (!isTaskActive()) return
 
-        val threadCount = threadProvider(task.platform).coerceAtLeast(1)
+        val threadCount = threadsFor(task).coerceAtLeast(1)
         val chunkDir = chunkDirOf(id).apply { mkdirs() }
         // 分片级校验：本次运行内记录每个分片下载时算出的摘要，合并时逐片重算比对（下面清空旧分片时会一并清掉）
         val partDigests = ConcurrentHashMap<String, String>()
@@ -1901,6 +2118,27 @@ class DownloadManager(
         // 注册实时统计：线程数 = 实际并发（受安全上限与内存预算约束）
         _stats.update { it + (id to DownloadStats(0L, -1L, actualWorkers)) }
 
+        // ★ 弹性区分配器（IDM 式动态分片）：按字节顺序发块、区间物理相邻，替代中点劈分（根治中后段掉速）。
+        //   续传：不完整 seg 删除重下；所有完整 seg 都登记到分配器，补洞时不覆盖已完成区间。
+        //   块大小随实时速度自适应并尾部收缩，保证全部连接忙到最后一块，消除"末尾只剩少数大块 → 拖尾特别慢"。
+        val completedElasticRanges = mutableListOf<LongRange>()
+        if (elasticStart < total) {
+            // 一趟遍历办两件事：
+            // - 不完整 seg 删除（重下）；
+            // - 完整块登记为「已完成区间」，包括空缺后方先完成的块（此前只推进连续前缀，那些块会被重复下载）。
+            //   只登记落在弹性区（>= elasticStart）的块，与下方进度统计口径一致，避免旧计划残留被当成已完成跳过。
+            chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }?.forEach { f ->
+                val range = parseSegRange(f) ?: return@forEach
+                if (f.length() < (range.last - range.first + 1)) {
+                    f.delete()
+                } else if (range.first >= elasticStart) {
+                    completedElasticRanges += range
+                }
+            }
+            completedElasticRanges.sortBy { it.first }
+        }
+        val elasticAllocator = ElasticAllocator(total, elasticStart, actualWorkers, chunkSize, completedElasticRanges)
+
         // 统计已有 part/seg 大小（断点续传起点）。
         // ★★ 必须按「当前计划」逐片校验，不能直接按磁盘长度求和：
         //    旧 job 残留的分片可能与当前计划重叠（分片数/片大小改过就必然错位），
@@ -1917,12 +2155,12 @@ class DownloadManager(
         val segRegionStart = mainPoolCount.toLong() * chunkSize
         chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }
             ?.forEach { f ->
-                val name = f.name.removePrefix("seg_").removeSuffix(".part")
-                val segStart = name.substringBefore('_').toLongOrNull()
-                val segEnd = name.substringAfter('_', "").toLongOrNull()
+                val range = parseSegRange(f) ?: return@forEach
                 // 落在主池区间里的 seg 属于旧计划残留：不计入（否则与主池的 part 重复计数）
-                if (segStart != null && segEnd != null && segStart >= segRegionStart) {
-                    downloaded.addAndGet(f.length().coerceIn(0L, (segEnd - segStart + 1).coerceAtLeast(0L)))
+                if (range.first >= segRegionStart) {
+                    downloaded.addAndGet(
+                        f.length().coerceIn(0L, (range.last - range.first + 1).coerceAtLeast(0L))
+                    )
                 }
             }
         // ★ 钳制到 total：防旧 job 残留累加导致显示"已下载 > 总大小"
@@ -1945,32 +2183,6 @@ class DownloadManager(
         val failReason = java.util.concurrent.atomic.AtomicReference<String?>(null)
         val rangeIgnoredCount = AtomicInteger(0)         // RANGE_IGNORED 累计次数（偶发 200 容忍）
 
-        // ★ 弹性区分配器（IDM 式动态分片）：按字节顺序发块、区间物理相邻，替代中点劈分（根治中后段掉速）。
-        //   续传：不完整 seg 删除重下；完整 seg 前缀推进 nextStart（弹性区按序分配，完成块天然是字节前缀）。
-        //   块大小随实时速度自适应并尾部收缩，保证全部连接忙到最后一块，消除"末尾只剩少数大块 → 拖尾特别慢"。
-        val elasticAllocator = ElasticAllocator(total, elasticStart, actualWorkers, chunkSize)
-        if (elasticStart < total) {
-            // 不完整 seg 删除（重下）
-            chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }?.forEach { f ->
-                val name = f.name.removePrefix("seg_").removeSuffix(".part")
-                val s = name.substringBefore('_').toLongOrNull() ?: return@forEach
-                val e = name.substringAfter('_').toLongOrNull() ?: return@forEach
-                if (f.length() < (e - s + 1)) f.delete()
-            }
-            // 推进到已完整前缀末尾（只前进，跳过已下载弹性块）
-            val doneSegs = chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }
-                ?.mapNotNull { f ->
-                    val name = f.name.removePrefix("seg_").removeSuffix(".part")
-                    val s = name.substringBefore('_').toLongOrNull() ?: return@mapNotNull null
-                    val e = name.substringAfter('_').toLongOrNull() ?: return@mapNotNull null
-                    if (f.length() >= (e - s + 1)) s to e else null
-                }?.sortedBy { it.first } ?: emptyList()
-            var resumeNext = elasticStart
-            for ((s, e) in doneSegs) {
-                if (s == resumeNext) resumeNext = e + 1 else break
-            }
-            elasticAllocator.skipTo(resumeNext)
-        }
         val elasticResults = ConcurrentHashMap<String, ChunkResult>()
         // 在飞分片表（key = m<片号> / seg@<起点> / retry@<起点>）：仅供看门狗算瞬时速度与抢占判定
         val inflightChunks = ConcurrentHashMap<String, InflightChunk>()
@@ -2186,10 +2398,10 @@ class DownloadManager(
             }
             // 弹性区：磁盘上长度不足的区间（worker 报 OK 也不放行）
             chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }?.forEach { f ->
-                val key = f.name.removePrefix("seg_").removeSuffix(".part")
-                val s = key.substringBefore('_').toLongOrNull() ?: return@forEach
-                val e = key.substringAfter('_').toLongOrNull() ?: return@forEach
-                if (f.length() < (e - s + 1) && seen.add(s)) add(RetryRange(s, e, f))
+                val range = parseSegRange(f) ?: return@forEach
+                if (f.length() < (range.last - range.first + 1) && seen.add(range.first)) {
+                    add(RetryRange(range.first, range.last, f))
+                }
             }
         }
         if (missing.isNotEmpty()) {
@@ -2280,7 +2492,7 @@ class DownloadManager(
         val mainFiles = (0 until mainPoolCount).map { File(chunkDir, "part_$it") }
         val elasticFiles = chunkDir.listFiles { f ->
             f.name.startsWith("seg_") && f.name.endsWith(".part")
-        }?.sortedBy { it.name.removePrefix("seg_").substringBefore('_').toLong() }
+        }?.sortedBy { parseSegRange(it)?.first ?: Long.MAX_VALUE }
             ?: emptyList()
         return mainFiles + elasticFiles
     }
@@ -2393,16 +2605,52 @@ class DownloadManager(
             hlsFile.delete()
             throw IllegalStateException("未授予存储权限，无法保存到下载目录")
         }
+        // HLS 合并产物是 TS：有 ffmpeg 时转封装成 MP4（-c copy），没有则保留 TS
+        val (outFile, outName) = prepareHlsOutput(id, task, hlsFile)
         val savedPath = withContext(Dispatchers.IO) {
-            DownloadSaver.save(task.fileName, hlsFile, effectiveSaveDir(task))
+            DownloadSaver.save(outName, outFile, effectiveSaveDir(task))
         }
             ?: throw IllegalStateException("保存到下载目录失败")
-        val hlsTotal = dao.get(id)?.totalSize ?: 0L
-        completeWithAvg(id, savedPath, hlsTotal)
-        Log.d(TAG, "hlsDownload: id=$id 下载完成 savedPath=$savedPath size=${hlsFile.length()}")
+        // 回写真实大小：HLS 链路此前从不写 totalSize，DB 里恒为 0 → UI 显示 0B
+        val realSize = File(savedPath).length().takeIf { it > 0 } ?: hlsFile.length()
+        if (outFile !== hlsFile) runCatching { outFile.delete() }
+        if (realSize > 0) dao.updateProgress(id, DownloadTaskEntity.STATUS_DOWNLOADING, realSize, realSize)
+        if (outName != task.fileName) dao.updateFileName(id, outName)
+        completeWithAvg(id, savedPath, realSize)
+        Log.d(TAG, "hlsDownload: id=$id 下载完成 savedPath=$savedPath size=$realSize")
         taskCallbacks.remove(id)?.let { cb -> runCatching { cb() } }
         _stats.update { it - id }
         hlsFile.delete()
+    }
+
+    /**
+     * HLS 产物收口：合并出来的 TS 若本机有 ffmpeg 就转封装成 MP4（`-c copy`，不重编码），
+     * 返回（最终文件, 最终文件名）；缺引擎 / 转换失败时原样返回 TS，避免名实不符。
+     * 转封装成功会把文件名同步改成 `.mp4`（列表显示与实际产物一致）。
+     */
+    private suspend fun prepareHlsOutput(
+        id: Long,
+        task: DownloadTaskEntity,
+        merged: File
+    ): Pair<File, String> {
+        if (!task.fileName.endsWith(".ts", ignoreCase = true)) return merged to task.fileName
+        val mp4 = File(AppContext.mergeDir, "hls_$id.mp4")
+        val remuxed = withContext(Dispatchers.IO) {
+            if (FfplayManager.locateFfmpeg() == null) {
+                // 缺引擎：只提示不阻塞 —— 本次照常保留 TS 完成；用户同意后后台装引擎，之后的任务自动转 MP4
+                EngineInstallPrompt.ask(EngineInstallPrompt.Reason.MERGE)
+                false
+            } else {
+                runCatching { mp4.delete() }
+                FfmpegMuxer.remuxToMp4(merged, mp4)
+            }
+        }
+        if (!remuxed || !mp4.isFile || mp4.length() == 0L) {
+            Log.w(TAG, "HLS 未转封装 MP4，保留 TS 产物 id=$id")
+            runCatching { mp4.delete() }
+            return merged to task.fileName
+        }
+        return mp4 to (task.fileName.dropLast(3) + ".mp4")
     }
 
     // ---------- DASH 双轨合轨 / 动态照片合成 ----------
@@ -2416,7 +2664,7 @@ class DownloadManager(
      *     的 moof/trun 并重建时间轴，同样只重封装、不重编码。
      *   - Android 版两路可分片并行；这里同样是**两轨并行 + 每轨多连接 Range 并发**
      *     （B 站 CDN 单连接通常只有 1~2 MB/s，串行单连接是「下载慢」的主因）。
-     *     连接数取用户设置（按 VIDEO 平台）并封顶 [RANGE_WORKERS_CAP]，每块至少 [DASH_CHUNK_MIN]。
+     *     连接数取用户设置（按 VIDEO 平台）并封顶 [DASH_WORKERS_CAP]，每块至少 [DASH_CHUNK_MIN]。
      *     服务器忽略 Range 时自动回退单流整文件（[ChunkDownloader.downloadFull]）。
      *     ⇒ 本路径**不做分片级断点续传**：暂停/失败后临时文件一律丢弃，恢复时两路整文件重下。
      *
@@ -2455,7 +2703,9 @@ class DownloadManager(
             val downloaded = AtomicLong(0)
             val lastAt = AtomicLong(0L)
             // 两轨并行 + 每轨多连接：CDN 对单连接的限速是 B 站下载慢的主因
-            val workers = min(threadProvider(DownloadPlatform.VIDEO), RANGE_WORKERS_CAP).coerceAtLeast(1)
+            // 线程数按任务所属视频平台取（旧任务的 platform 可能是 "video"，同样能取到兜底值）
+            val workerPlatform = task.platform.ifBlank { DownloadPlatform.VIDEO }
+            val workers = min(threadProvider(workerPlatform), DASH_WORKERS_CAP).coerceAtLeast(1)
             val speedRecorder = SpeedRecorder()
             // 下载阶段只映射到 0~90%：把最后 10% 留给合轨，否则合轨时进度会从 100% 往回跳
             fun reported(done: Long): Long = if (total > 0) minOf(done, total) * 9 / 10 else done
@@ -3052,13 +3302,28 @@ class DownloadManager(
             }
             if (!isTaskActive()) throw CancellationException("下载被取消")
             if (!ok) throw IllegalStateException("HLS 转码流下载失败")
+            // HLS 合并产物是 TS：有 ffmpeg 时转封装成 MP4（-c copy），没有则保留 TS
+            val (outFile, outName) = prepareHlsOutput(id, task, loc.partFile)
             val savedPath = withContext(Dispatchers.IO) {
-                DownloadSaver.commitDirectPart(loc.partFile, loc.destDir, loc.finalName)
+                if (outFile === loc.partFile) {
+                    DownloadSaver.commitDirectPart(outFile, loc.destDir, outName)
+                } else {
+                    DownloadSaver.save(outName, outFile, effectiveSaveDir(task))
+                }
             } ?: throw IllegalStateException("直写：无法创建最终文件（目标目录不可用或文件名冲突）")
+            val realSize = File(savedPath).length().takeIf { it > 0 } ?: loc.partFile.length()
+            if (outFile !== loc.partFile) {
+                // 转封装路径：TS 临时文件没走 commitDirectPart（改名即提交），需自行清理，
+                // 否则会在下载目录留下一个 .part 孤儿文件
+                runCatching { outFile.delete() }
+                DownloadSaver.deleteDirectPart(loc.partFile.absolutePath)
+            }
             dao.updateDirect(id, "", 0)
-            val hlsTotal = dao.get(id)?.totalSize ?: 0L
-            completeWithAvg(id, savedPath, hlsTotal)
-            Log.d(TAG, "hlsDownloadDirect: id=$id 直写完成 savedPath=$savedPath")
+            // 回写真实大小：HLS 链路此前从不写 totalSize，DB 里恒为 0 → UI 显示 0B
+            if (realSize > 0) dao.updateProgress(id, DownloadTaskEntity.STATUS_DOWNLOADING, realSize, realSize)
+            if (outName != task.fileName) dao.updateFileName(id, outName)
+            completeWithAvg(id, savedPath, realSize)
+            Log.d(TAG, "hlsDownloadDirect: id=$id 直写完成 savedPath=$savedPath size=$realSize")
             taskCallbacks.remove(id)?.let { cb -> runCatching { cb() } }
         } catch (e: CancellationException) {
             DownloadSaver.deleteDirectPart(directPath)
@@ -3095,7 +3360,7 @@ class DownloadManager(
         }
         val part = loc.partFile
         val destDir = part.parentFile ?: throw IllegalStateException("直写：目标目录不可用")
-        val threadCount = threadProvider(task.platform).coerceAtLeast(2)
+        val threadCount = threadsFor(task).coerceAtLeast(2)
         // 迅雷 CDN 对单文件并发 Range 有阈值（与缓存路径同一套限制），直写也必须钳到安全上限
         val isXunlei = headers["User-Agent"]?.contains("xunlei", ignoreCase = true) == true ||
             task.url.contains("xunlei", ignoreCase = true)

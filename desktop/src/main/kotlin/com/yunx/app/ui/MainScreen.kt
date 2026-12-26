@@ -28,6 +28,7 @@ import androidx.compose.material.icons.outlined.Bookmarks
 import androidx.compose.material.icons.outlined.Campaign
 import androidx.compose.material.icons.outlined.GridView
 import androidx.compose.material.icons.outlined.Refresh
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
@@ -38,13 +39,13 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.SnackbarHost
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.rememberTopAppBarState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
@@ -62,6 +63,7 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import com.yunx.app.AppContext
 import com.yunx.app.data.announcement.AnnouncementReadStore
 import com.yunx.app.data.backup.AuthBackupManager
+import com.yunx.app.data.bridge.BrowserBridge
 import com.yunx.app.data.db.AppDatabase
 import com.yunx.app.data.download.ChunkDownloader
 import com.yunx.app.data.download.DownloadManager
@@ -81,6 +83,8 @@ import com.yunx.app.data.network.Pan123Api
 import com.yunx.app.data.network.QuarkApi
 import com.yunx.app.data.network.UCApi
 import com.yunx.app.data.network.XunleiApi
+import com.yunx.app.data.network.video.VideoMedia
+import com.yunx.app.data.network.video.VideoParseResult
 import com.yunx.app.data.network.video.VideoPlatform
 import com.yunx.app.data.download.VideoDownloads
 import com.yunx.app.data.update.UpdateChecker
@@ -114,8 +118,10 @@ import com.yunx.app.data.repository.UCResolveRepository
 import com.yunx.app.data.repository.XunleiAccountRepository
 import com.yunx.app.data.repository.XunleiResolveRepository
 import com.yunx.app.ui.clipboard.ClipboardLinkController
+import com.yunx.app.ui.jcef.JcefHolder
 import com.yunx.app.ui.clipboard.ClipboardLinkDetector
 import com.yunx.app.ui.clipboard.ClipboardLinkPopup
+import com.yunx.app.ui.components.BrowserHookController
 import com.yunx.app.ui.components.FadeAlertDialog
 import com.yunx.app.ui.components.OverlayDialogHost
 import com.yunx.app.ui.login.BaiduLoginScreen
@@ -147,6 +153,7 @@ import com.yunx.app.ui.screens.StorageDirectoryScreen
 import com.yunx.app.ui.screens.OnboardingScreen
 import com.yunx.app.ui.screens.ResolveScreen
 import com.yunx.app.ui.screens.VideoResolveScreen
+import com.yunx.app.ui.screens.VideoStreamMode
 import com.yunx.app.ui.screens.SettingsScreen
 import com.yunx.app.ui.screens.SupportScreen
 import com.yunx.app.ui.screens.ThemeScreen
@@ -355,10 +362,12 @@ fun MainScreen(
         TrayManager.showNotification("云析", "已最小化到系统托盘，下载仍在后台继续")
     }
 
-    // 监听关闭请求信号
-    LaunchedEffect(closeRequested) {
-        if (!closeRequested) return@LaunchedEffect
-        val behavior = settings.closeBehavior
+    // 监听关闭请求信号（窗口 X）与 macOS 的退出请求（⌘Q）
+    val quitRequested = JcefHolder.quitRequested
+    LaunchedEffect(closeRequested, quitRequested) {
+        if (!closeRequested && !quitRequested) return@LaunchedEffect
+        // ⌘Q 就是「退出」：不询问、也不最小化到托盘，只有下载未完成时才确认
+        val behavior = if (quitRequested) SettingsRepository.CLOSE_BEHAVIOR_EXIT else settings.closeBehavior
         val hasActiveDownloads = tasks.any {
             it.status == DownloadTaskEntity.STATUS_DOWNLOADING || it.status == DownloadTaskEntity.STATUS_PENDING
         }
@@ -380,6 +389,7 @@ fun MainScreen(
             }
         }
         onCloseHandled()
+        JcefHolder.onQuitHandled()
     }
 
     val viewModel: QuarkAccountViewModel = viewModel(
@@ -786,24 +796,12 @@ fun MainScreen(
             VideoResolveScreen(
                 viewModel = videoResolveViewModel,
                 onBack = { videoResolveText = null },
-                onDownload = { medias ->
+                onDownload = { medias, streamMode ->
                     val result = (videoResolveViewModel.uiState as? VideoResolveUiState.Success)?.result
                     if (result != null && medias.isNotEmpty()) {
                         scope.launch {
-                            medias.forEachIndexed { index, media ->
-                                downloadManager.enqueue(
-                                    url = media.url,
-                                    fileName = VideoDownloads.fileNameFor(result, media, index, medias.size),
-                                    headers = media.headers,
-                                    size = media.size,
-                                    platform = DownloadPlatform.VIDEO,
-                                    // DASH 音轨 / 动图资源随任务落库，由 DownloadManager 决定是否合轨或合成
-                                    mergeAudioUrl = media.audioUrl,
-                                    mergeAudioHeaders = media.audioHeaders,
-                                    motionUrl = media.motionUrl
-                                )
-                            }
-                            SnackbarController.show("已加入下载队列（${medias.size} 项）")
+                            val queued = enqueueVideoMedias(downloadManager, result, medias, streamMode)
+                            SnackbarController.show("已加入下载队列（$queued 项）")
                             currentTab = MainTab.Download
                             videoResolveViewModel.reset()
                             videoResolveText = null
@@ -837,8 +835,6 @@ fun MainScreen(
     val topAppBarState = rememberTopAppBarState()
     val scrollBehavior = TopAppBarDefaults.exitUntilCollapsedScrollBehavior(topAppBarState)
 
-    // 全局 Snackbar 宿主
-    val snackbarHostState = rememberGlobalSnackbarHostState()
 
     /**
      * 应用内公告：顶栏红点角标 + 启动弹窗。
@@ -872,10 +868,15 @@ fun MainScreen(
         val release = runCatching {
             UpdateChecker.fetchLatestRelease(settings.acceptPrereleaseUpdate)
         }.getOrNull() ?: return@LaunchedEffect
-        if (UpdateChecker.compareVersions(release.tagName, UpdateChecker.currentVersion()) <= 0) {
+        val current = UpdateChecker.currentVersion()
+        if (UpdateChecker.compareVersions(release.tagName, current) <= 0) {
             return@LaunchedEffect
         }
-        if (AppContext.miscPrefs.get("ignored_version", null) == release.tagName) return@LaunchedEffect
+        // 强制更新不受「不再提示该版本」影响（用户之前忽略过也要拦）
+        val mandatory = release.isMandatoryFor(current)
+        if (!mandatory && AppContext.miscPrefs.get("ignored_version", null) == release.tagName) {
+            return@LaunchedEffect
+        }
         startupUpdateRelease = release
     }
 
@@ -1131,10 +1132,7 @@ fun MainScreen(
                 }
             }
             // 全局 Snackbar（悬浮底部居中）
-            SnackbarHost(
-                hostState = snackbarHostState,
-                modifier = Modifier.align(Alignment.BottomCenter)
-            )
+            GlobalSnackbarHost()
         }
 
         // 关于云析：叠加覆盖层（淡入 + 轻微缩放过渡）
@@ -1333,6 +1331,81 @@ fun MainScreen(
         // 合轨在后台线程触发，必须挂在根部常驻组合里才弹得出来。
         EngineInstallPromptHost()
 
+        // 浏览器插件劫持下载询问弹窗是「独立顶层窗口」（见 BrowserHookDialogWindow，
+        // 挂在 Main.kt 的 application 内），拿不到这里的 DownloadManager / scope，
+        // 所以把「交给云析下载」的处理器注册进去；窗口关闭时注销。
+        DisposableEffect(Unit) {
+            BrowserHookController.onAccept = { hook, dir, threads ->
+                scope.launch {
+                    downloadManager.enqueue(
+                        url = hook.url,
+                        fileName = hook.fileName,
+                        headers = hook.headers,
+                        size = hook.fileSize,
+                        platform = DownloadPlatform.BROWSER,
+                        saveDir = dir,
+                        threads = threads
+                    )
+                    currentTab = MainTab.Download
+                    SnackbarController.show("已交给云析下载：${hook.fileName}（$threads 线程）")
+                }
+            }
+            onDispose { BrowserHookController.onAccept = null }
+        }
+
+        // 浏览器插件「B 站专属页」提交的解析下载：插件页已选好清晰度与下载方式，
+        // 这里静默解析后直接入队（不弹窗、不切到解析页），只切下载 Tab 并轻提示结果。
+        DisposableEffect(Unit) {
+            BrowserBridge.onBiliRequest = { req ->
+                scope.launch {
+                    try {
+                        val result = videoResolveViewModel.parseForPlugin(
+                            req.bvid,
+                            req.qn.takeIf { it > 0 }
+                        )
+                        val queued = enqueueVideoMedias(
+                            downloadManager, result, result.medias, biliStreamMode(req.mode)
+                        )
+                        if (queued > 0) {
+                            SnackbarController.show("已加入下载队列（$queued 项）")
+                            currentTab = MainTab.Download
+                        } else {
+                            SnackbarController.show("B 站未解析到可下载的资源")
+                        }
+                    } catch (e: Exception) {
+                        SnackbarController.show("B 站解析失败：${e.message ?: "未知错误"}")
+                    }
+                }
+                true
+            }
+            onDispose { BrowserBridge.onBiliRequest = null }
+        }
+
+        // 浏览器插件「其他视频平台页」（抖音 / 微博 / AcFun …）提交的解析下载：
+        // 插件读不到这些平台的清晰度档位，只把页面链接交过来，这里静默解析（含短链展开）后按合并下载入队。
+        DisposableEffect(Unit) {
+            BrowserBridge.onVideoRequest = { req ->
+                scope.launch {
+                    try {
+                        val result = videoResolveViewModel.parseForPluginUrl(req.url)
+                        val queued = enqueueVideoMedias(
+                            downloadManager, result, result.medias, VideoStreamMode.MERGE
+                        )
+                        if (queued > 0) {
+                            SnackbarController.show("已加入下载队列（$queued 项）")
+                            currentTab = MainTab.Download
+                        } else {
+                            SnackbarController.show("${req.platform.ifBlank { "视频" }} 未解析到可下载的资源")
+                        }
+                    } catch (e: Exception) {
+                        SnackbarController.show("视频解析失败：${e.message ?: "未知错误"}")
+                    }
+                }
+                true
+            }
+            onDispose { BrowserBridge.onVideoRequest = null }
+        }
+
         // 关闭确认弹窗（退出 / 最小化到托盘 / 取消）
         CloseConfirmDialog(
             visible = showCloseDialog,
@@ -1360,6 +1433,10 @@ fun MainScreen(
                 }
             }
         )
+
+        // 下载完成后关机：全部任务结束时弹倒计时确认（可取消）。放在 MainScreen 根部而非下载页，
+        // 这样切到别的 Tab（下载页被销毁）时仍能看到并取消倒计时；判定逻辑在 DownloadViewModel。
+        DownloadShutdownDialog(downloadViewModel)
 
         if (showGitHubTokenDialog) {
             com.yunx.app.ui.login.GitHubSignInDialog(
@@ -1439,7 +1516,8 @@ fun MainScreen(
                         // （将来有更新的版本仍会提示，不是全局关闭更新检查）
                         AppContext.miscPrefs.put("ignored_version", release.tagName)
                         startupUpdateRelease = null
-                    }
+                    },
+                    mandatory = release.isMandatoryFor(UpdateChecker.currentVersion())
                 )
             }
         }
@@ -1472,6 +1550,140 @@ fun MainScreen(
         }
         }
     }
+}
+
+/**
+ * 「下载完成后关机」倒计时确认弹窗。
+ *
+ * 只在 [DownloadViewModel.shutdownCountdown] 非空时显示（倒计时剩余秒数）。
+ * 单独抽成一个 composable，让它自己订阅倒计时状态：每秒只重组这一小块，
+ * 不会带着整个 MainScreen（很大）每秒重组一次。
+ *
+ * 点遮罩不关闭（[FadeAlertDialog.onDismissRequest] 空实现）：这个弹窗是「即将关机」的最后提醒，
+ * 误触关闭后仍会照常关机，所以只能显式选「取消关机」或「立即关机」。
+ */
+@Composable
+private fun DownloadShutdownDialog(viewModel: DownloadViewModel) {
+    val countdown by viewModel.shutdownCountdown.collectAsState()
+    val seconds = countdown ?: return
+    val cancelButton: (@Composable () -> Unit)? = if (seconds > 0) {
+        { TextButton(onClick = { viewModel.cancelShutdownCountdown() }) { Text("取消关机") } }
+    } else null
+    FadeAlertDialog(
+        visible = true,
+        onDismissRequest = {},
+        title = { Text("下载已完成") },
+        text = {
+            Text(
+                if (seconds > 0) "全部下载任务已完成，将在 $seconds 秒后自动关机。"
+                else "正在关机…",
+                style = MaterialTheme.typography.bodyMedium
+            )
+        },
+        confirmButton = {
+            Button(onClick = { viewModel.shutdownNow() }) { Text("立即关机") }
+        },
+        dismissButton = cancelButton
+    )
+}
+
+/**
+ * 把一批视频媒体按分轨方式加入下载队列，返回实际入队条数。
+ *
+ * - 非分轨媒体（[VideoMedia.audioUrl] 为空）或 [VideoStreamMode.MERGE]：一条任务，音轨随任务落库由
+ *   `DownloadManager` 负责合轨；
+ * - [VideoStreamMode.AUDIO]：只下音轨（`.m4a`）；[VideoStreamMode.VIDEO]：只下视频轨（无声）；
+ * - [VideoStreamMode.SEPARATE]：两轨各一条任务，不合轨。
+ *
+ * 解析页的「下载所选」与浏览器插件「B 站专属页」都走这里，保证两条入口行为一致。
+ */
+private suspend fun enqueueVideoMedias(
+    downloadManager: DownloadManager,
+    result: VideoParseResult,
+    medias: List<VideoMedia>,
+    streamMode: VideoStreamMode
+): Int {
+    val platform = DownloadPlatform.forVideoPlatform(result.platform)
+    var queued = 0
+    suspend fun enqueueOne(
+        url: String,
+        fileName: String,
+        headers: Map<String, String>,
+        size: Long,
+        mergeAudioUrl: String = "",
+        mergeAudioHeaders: Map<String, String> = emptyMap(),
+        motionUrl: String = ""
+    ) {
+        if (url.isBlank()) return
+        downloadManager.enqueue(
+            url = url,
+            fileName = fileName,
+            headers = headers,
+            size = size,
+            platform = platform,
+            // DASH 音轨 / 动图资源随任务落库，由 DownloadManager 决定是否合轨或合成
+            mergeAudioUrl = mergeAudioUrl,
+            mergeAudioHeaders = mergeAudioHeaders,
+            motionUrl = motionUrl
+        )
+        queued++
+    }
+    medias.forEachIndexed { index, media ->
+        val baseName = VideoDownloads.fileNameFor(result, media, index, medias.size)
+        val stem = baseName.substringBeforeLast('.', baseName)
+        val ext = baseName.substringAfterLast('.', "mp4").ifBlank { "mp4" }
+        val dash = media.audioUrl.isNotBlank()
+        when {
+            // 非分轨媒体（或用户选「合并」）：保持原有行为
+            !dash || streamMode == VideoStreamMode.MERGE -> enqueueOne(
+                url = media.url,
+                fileName = baseName,
+                headers = media.headers,
+                size = media.size,
+                mergeAudioUrl = media.audioUrl,
+                mergeAudioHeaders = media.audioHeaders,
+                motionUrl = media.motionUrl
+            )
+            // 仅音频：只下音轨，存 .m4a
+            streamMode == VideoStreamMode.AUDIO -> enqueueOne(
+                url = media.audioUrl,
+                fileName = "$stem-audio.m4a",
+                headers = media.audioHeaders,
+                size = -1L
+            )
+            // 仅视频：只下视频轨（无声）
+            streamMode == VideoStreamMode.VIDEO -> enqueueOne(
+                url = media.url,
+                fileName = "$stem-video.$ext",
+                headers = media.headers,
+                size = media.size
+            )
+            // 分别保存：两轨各一个任务，不合轨
+            else -> {
+                enqueueOne(
+                    url = media.url,
+                    fileName = "$stem-video.$ext",
+                    headers = media.headers,
+                    size = media.size
+                )
+                enqueueOne(
+                    url = media.audioUrl,
+                    fileName = "$stem-audio.m4a",
+                    headers = media.audioHeaders,
+                    size = -1L
+                )
+            }
+        }
+    }
+    return queued
+}
+
+/** 插件页传来的下载方式字符串 → 分轨下载方式（未知值按「合并」处理） */
+private fun biliStreamMode(mode: String): VideoStreamMode = when (mode.lowercase()) {
+    "video" -> VideoStreamMode.VIDEO
+    "audio" -> VideoStreamMode.AUDIO
+    "separate" -> VideoStreamMode.SEPARATE
+    else -> VideoStreamMode.MERGE
 }
 
 /**
