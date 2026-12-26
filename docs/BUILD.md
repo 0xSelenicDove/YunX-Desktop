@@ -4,35 +4,18 @@
 
 ## 环境要求
 
-要求：Windows 10/11 x64。
+要求：Apple 芯片的 Mac。
 
 | 依赖 | 说明 |
 | --- | --- |
-| JDK 17 | 缺失时 `jdk-setup.ps1` 自动下载便携版 |
+| JDK 17 | 开发运行用任意 JDK 17；打包需要支持 jpackage 的发行版（例如 Eclipse Temurin 17），通过 `JAVA_HOME` 指定 |
 | Gradle | 由 wrapper 自动拉取，无需手动安装 |
-| **C++ 编译器** | 托盘菜单配色桥接层 `native/darkmode.cpp` 需编译为 `darkmode.dll`：优先 `cl.exe`（Visual Studio 2019/2022，勾选「使用 C++ 的桌面开发」工作负载），否则回退 `g++`（MinGW） |
-| Inno Setup 6 | 仅打安装包需要；缺失时脚本自动下载并静默安装 |
 
-**缺 C++ 编译器时**：`run` / `package` / `installer` 会在编译 `darkmode.dll` 这一步失败；
-`run.ps1 build` 只编译 Kotlin，不受影响。
-
-## 命令
-
-```powershell
-git clone https://github.com/tidain/YunX-Desktop.git
-cd YunX-Desktop
-
-.\run.ps1 run        # 编译并启动（开发，含 darkmode.dll）
-.\run.ps1 build      # 仅编译 Kotlin（不需要 C++ 编译器）
-.\run.ps1 package    # 免安装便携版 → release\YunX-Desktop\
-.\run.ps1 installer  # 单文件安装程序 → release\YunX-Desktop-setup-*.exe
-```
-
-也可双击 `run.bat`（走同一入口）。中文向导语言包随仓库分发（`installer\ChineseSimplified.isl`）。
+Windows 版的源码和打包脚本请见上游 [tidain/YunX-Desktop](https://github.com/tidain/YunX-Desktop)。
 
 ## 版本号
 
-根目录 `version.txt` 是**唯一版本来源**：jpackage 版本、便携包 / 安装包的文件名与程序版本、
+根目录 `version.txt` 是**唯一版本来源**：jpackage 版本和
 应用内「关于页 / 更新检测」全部由它派生。**发版只需改这一个文件。**
 
 ```
@@ -42,9 +25,7 @@ Mac=2            ← macOS 版构建序号；发布标签须为 v<版本号>-mac
 ```
 
 第二行写 `Beta=1` 时，构建出的 `APP_IS_PREVIEW = true`，关于页版本号旁会显示**黄色 Beta 标记**。
-打包脚本只取第一行作为版本号，第二行不参与文件名 / jpackage 版本。
-
-启动器 exe 的版本资源（公司 `tidain`、版权 `Copyright (C) 2026 tidain`）也在打包时由该版本号生成。
+jpackage 只用第一行作为版本号。
 
 ### 发布说明里的强制更新字段
 
@@ -60,52 +41,13 @@ Mac=2            ← macOS 版构建序号；发布标签须为 v<版本号>-mac
 - 两个字段缺任意一个 / 为空 / 解析不出来 → 一律**不强制**（老用户不会被锁死）。
 - 强制更新时更新弹窗不可关闭、没有「稍后 / 不再提示该版本」，且不受用户之前「不再提示该版本」的影响。
 
-## 打包产物
-
-| 产物 | 位置 | 说明 |
-| --- | --- | --- |
-| 便携版 | `release\YunX-Desktop\` | 整个文件夹拷走即用，双击 `YunX-Desktop.exe` 运行，无需安装 |
-| 安装程序 | `release\YunX-Desktop-setup-<版本>.exe` | 每用户安装到 `%LOCALAPPDATA%\Programs\YunX-Desktop`，无需管理员权限；创建开始菜单 / 桌面快捷方式「云析」，可卸载 |
-
-打包脚本会自动结束正在运行的程序实例，并在输出目录被占用时重试删除。
-
-便携包约 230MB（其中运行期 JRE 约 40MB、CEF 原生库压缩包约 110MB），体积主要来自 Chromium。
-
-## 发布包体积裁剪
-
-打包脚本只改**发布包里的文件**，不改变编译期依赖，也不改变任何功能：
-
-| 项目 | 处理 | 效果 |
-| --- | --- | --- |
-| `material-icons-extended` | 扫描所有 class 的常量池，只保留实际被引用的图标类 | 0.2 MB（完整包 36 MB） |
-| `sqlite-jdbc` | 只保留 `org/sqlite/native/Windows/x86_64` 原生库 | 2.37 → 0.75 MB |
-| `skiko-awt-runtime-windows-x64` | 从 `app\` 载荷里去掉 jar（原生库仍解到 `app\` 供加载） | −10.3 MB |
-| **CEF 原生库** | jar 内嵌 `tar.gz` 重打成 `tar.gz`（gzip），语言包只留 `zh-CN` | 131 → 110 MB |
-| `runtime\lib\jvm.lib` / `runtime\bin\splashscreen.dll` | 运行时用不到（链接期文件 / jpackage 默认启动器闪屏），jlink 后删除 | −1.2 MB |
-
-### CEF 原生库重打（tar.gz）
-
-发布包**不再**随带 `jcef-natives-*.jar`（解包后 261MB，gzip 后 120MB），而是：
-
-1. 打包时 `:desktop:exportJcefNatives` 单独导出原生 jar（`exportRuntimeLibs` 会排除它），
-   由 `JcefNativesPacker` 重打成 `app\jcef-natives.tar.gz`（沿用 gzip，不做 xz/LZMA2 —— 实测 xz 对内嵌浏览器不友好）；
-2. 运行期首次需要内嵌浏览器时，`JcefNativesInstaller` 把它解到 `<缓存>\jcef-bundle`，
-   写 `install.lock` 与就绪标记（记录压缩包大小 / 时间，换包自动重解）；
-3. 随后 `CefAppBuilder.setSkipInstallation(true)`，jcefmaven 不再去找 classpath 里的原生 jar。
-
-开发运行（`run.ps1 run`）不吃这套：原生 jar 仍在 classpath 上，也没有这个压缩包，
-`ensureInstalled` 返回 false，行为与改动前一致。
-
-> 升级 jcef 版本只需改 `desktop/build.gradle.kts` 里的依赖坐标，打包脚本与压缩器无需改动。
-
 ## 体积与本地裁剪包
 
-`desktop/libs/` 下有三个**随仓库分发**的 jar，都是为了压缩体积或规避仓库坐标问题，改动前先读各自的说明：
+`desktop/libs/` 下有两个**随仓库分发**的 jar，都是为了压缩体积或规避仓库坐标问题，改动前先读各自的说明：
 
 | 文件 | 作用 | 重新生成 |
 | --- | --- | --- |
 | `material-color-utilities-1.0.0.jar` | 主题种子色（该库无公开 Maven 坐标，从 material 1.14.0 AAR 解包 `classes.jar`） | 升级 material 依赖时需重新解包 |
-| `sqlite-jdbc-3.47.1.0-win.jar` | 只保留 `org/sqlite/native/Windows` 的 SQLite JDBC（官方包 13.6 MB → 2.4 MB） | 升级 sqlite-jdbc 时：解压官方 jar，删掉 `org/sqlite/native/{Mac,Linux,Linux-Musl,FreeBSD,Linux-Android}` 后重新打包 |
 | `material-icons-extended-trimmed-1.7.3.jar` | 只保留项目实际引用的图标（官方包 36 MB → 219 KB） | 见下 |
 
 ### 图标裁剪包
@@ -139,14 +81,11 @@ Get-ChildItem desktop\src\main\kotlin -Recurse -Filter *.kt | ForEach-Object {
 | 目录 | 说明 |
 | --- | --- |
 | `desktop/` | 应用本体（Kotlin + Compose Multiplatform） |
-| `desktop/native/` | 原生桥接层源码（`darkmode.cpp` → `darkmode.dll`） |
-| `launcher/` | 自研启动器（C# 编译为无控制台窗口的 exe；固定读取 `app\YunX-Desktop.cfg`，改 exe 名或放在中文路径下都不会失效，同时负责启动闪屏与主窗口交叉淡入） |
-| `installer/` | Inno Setup 脚本与中文语言包 |
+| `desktop/macos/` | 签名 helper 的补丁与构建脚本 |
+| `browser-extension/` | 浏览器插件 |
 | `docs/` | 文档（见 [README](../README.md#文档)） |
 
-## 本地 macOS 开发运行
-
-本分支支持 macOS 原版 Compose 界面。使用 JDK 17：
+## 运行、测试与打包
 
 ```sh
 ./run.sh :desktop:run    # JVM 开发运行；签名校验应使用下方的 .app 构建验证
@@ -157,13 +96,13 @@ open desktop/build/compose/binaries/main/app/YunX-Desktop.app
 ```
 
 本工作区可用的 Temurin 路径为 `.tmp/jdk-17.0.21+9/Contents/Home`。
-macOS 使用对应架构的 SQLite 和 JavaFX 原生库，不编译 Windows 的 darkmode.dll。
+macOS 使用对应架构的 SQLite 和 JavaFX 原生库。
 
-内嵌浏览器在 macOS 上是系统 WebKit，应用包不含 Chromium；Windows 仍用 JCEF 132：
+内嵌浏览器是系统 WebKit，应用包不含 Chromium：
 - `desktop/macos/webkit/YunXWebView.m` 由构建任务 `compileWebKitBridge` 用 clang 编译（需要 Xcode 命令行工具），
   打进 jar，运行时由 JNA 释放并加载，Kotlin 侧入口为 `ui/webkit/WebKitBridge.kt`。
-- JCEF 在 macOS 上只参与编译。引用 `org.cef` 的代码都放在单独的类里，经 `BrowserEngine` / `HiddenPage` 选择，
-  `MacRuntimeTest` 会检查 macOS 用到的类不依赖它。
+- 上游的 JCEF（Chromium）代码保留下来，便于合并上游改动，但只参与编译。引用 `org.cef` 的代码都放在单独的类里，
+  由 `BrowserEngine` / `HiddenPage` 决定用哪个引擎；`MacRuntimeTest` 会检查实际用到的类不依赖它。
 - 抖音会拒绝被脚本改动过的 WebKit 页面，所以 macOS 只读取页面自己显示的数据（`DouyinPageState.kt`）。
 - 网页登录态由系统保存在 `~/Library/WebKit/com.yunx.desktop`，不在应用的数据目录里。
 

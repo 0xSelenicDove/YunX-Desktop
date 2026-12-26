@@ -35,12 +35,7 @@ dependencies {
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-swing:1.9.0")
 
     // Room -> 纯 JDBC SQLite
-    // Windows 使用裁剪包；macOS 使用包含对应原生库的官方包。
-    if (isMac) {
-        implementation("org.xerial:sqlite-jdbc:3.47.1.0")
-    } else {
-        implementation(files("libs/sqlite-jdbc-3.47.1.0-win.jar"))
-    }
+    implementation("org.xerial:sqlite-jdbc:3.47.1.0")
     // Android 内置 org.json 的 JVM 等价物
     implementation("org.json:json:20240303")
     runtimeOnly("org.slf4j:slf4j-jdk14:2.0.16")
@@ -71,26 +66,10 @@ dependencies {
     implementation("net.java.dev.jna:jna:5.14.0")
     implementation("net.java.dev.jna:jna-platform:5.14.0")
 
-    // 方案 B：内嵌浏览器。Windows 用 Chromium（JCEF），jcefmaven 负责原生库装载；
-    // macOS 用系统 WebKit（见 macos/webkit/YunXWebView.m），JCEF 只参与编译、不进应用包。
-    val jcefScope = if (isMac) "compileOnly" else "implementation"
-    jcefScope("me.friwi:jcefmaven:132.3.1") {
-        // jogl / gluegen 只服务于 JCEF 的离屏渲染（OSR）；本项目用窗口态浏览器
-        // （createBrowser + createImmediately），不打进安装包可省约 5.4 MB。
-        // ★ 若将来改用 OSR（无窗口渲染），必须去掉这两条排除。
-        exclude(group = "me.friwi", module = "jogl-all")
-        exclude(group = "me.friwi", module = "gluegen-rt")
-    }
-    // tar.gz 读写：CEF 原生库发布包（打包期重打成 gzip，运行期自解包）
-    // jcefmaven 已传递引入 commons-compress，这里显式声明版本以保证稳定
-    jcefScope("org.apache.commons:commons-compress:1.27.1")
-    // ★ 原生库只在开发运行（gradle run）时由 jcefmaven 从 classpath 里取；
-    //   发布包不随带这个 120MB 的 jar，改由打包脚本用 JcefNativesPacker 重打成
-    //   app\jcef-natives.tar.gz（裁剪语言包），首次使用时由 JcefNativesInstaller 解开。
-    //   见 portable-package.ps1 [2c/5] 与 ui/jcef/JcefNativesInstaller.kt。
-    if (!isMac) {
-        implementation("me.friwi:jcef-natives-windows-amd64:jcef-1770317+cef-132.3.1+g144febe+chromium-132.0.6834.83")
-    }
+    // 方案 B：内嵌浏览器用系统 WebKit（见 macos/webkit/YunXWebView.m）。
+    // 上游的 JCEF 代码保留以便合并上游改动，只参与编译，不进应用包。
+    compileOnly("me.friwi:jcefmaven:132.3.1")
+    compileOnly("org.apache.commons:commons-compress:1.27.1")
 
     testImplementation(kotlin("test"))
     testImplementation("junit:junit:4.13.2")
@@ -152,15 +131,6 @@ val generateAppVersion by tasks.registering {
 }
 kotlin.sourceSets["main"].kotlin.srcDir(generateAppVersion)
 
-// ---- 遮罩选位器 EXE 打进 jar 资源 ----
-// picker\PositionPicker.cs 由 run.ps1 / portable-package.ps1 用 csc 编到仓库根 build\ 下，
-// 这里把它作为资源塞进 jar 的 yunx\ 前缀；运行期由 util/PositionPicker.kt 释放到 %TEMP% 再执行，
-// 因此发布包目录里不再出现这个原生 exe。（文件不存在时 from() 会静默跳过）
-tasks.named<ProcessResources>("processResources") {
-    val pickerExe = rootProject.layout.projectDirectory.file("build/YunX-PositionPicker.exe")
-    from(pickerExe) { into("yunx") }
-}
-
 tasks.withType<Test> {
     if (isMac) jvmArgs(macAwtJvmArgs)
     useJUnit()
@@ -209,89 +179,6 @@ tasks.register<JavaExec>("testInProcess") {
         "com.yunx.app.data.network.LanzouJsVarTest",
         "com.yunx.app.util.FilePreferencesTest"
     )
-}
-
-// 编译 native/darkmode.cpp → build/native/darkmode.dll（托盘原生菜单暗色桥接层）
-val nativeSrcDir = file("native")
-val nativeOutDir = layout.buildDirectory.dir("native").get().asFile
-val darkModeSrc = File(nativeSrcDir, "darkmode.cpp")
-val darkModeOut = File(nativeOutDir, "darkmode.dll")
-
-// 定位 MSVC 的 vcvars64.bat（cl 直接调会找不到 windows.h / CRT 库，必须先 call 它）
-fun findMsvcVcvars(): File? {
-    val roots = listOf(
-        "C:/Program Files/Microsoft Visual Studio/2022",
-        "C:/Program Files (x86)/Microsoft Visual Studio/2022",
-        "C:/Program Files/Microsoft Visual Studio/2019",
-        "C:/Program Files (x86)/Microsoft Visual Studio/2019"
-    )
-    for (root in roots) {
-        val f = File(root)
-        if (!f.isDirectory) continue
-        val editions = f.listFiles() ?: continue
-        for (ed in editions) {
-            val bat = File(ed, "VC/Auxiliary/Build/vcvars64.bat")
-            if (bat.isFile) return bat
-        }
-    }
-    return null
-}
-
-val compileDarkMode by tasks.registering(Exec::class) {
-    val vcvars = findMsvcVcvars()
-    inputs.file(darkModeSrc)
-    outputs.file(darkModeOut)
-    doFirst {
-        nativeOutDir.mkdirs()
-    }
-    if (vcvars != null) {
-        commandLine(
-            "cmd", "/c",
-            "call \"${vcvars.absolutePath}\" >nul && " +
-                "cl /nologo /utf-8 /LD \"${darkModeSrc.absolutePath}\" " +
-                "/Fe:\"${darkModeOut.absolutePath}\" " +
-                "/Fo:\"${nativeOutDir.absolutePath}\\\\\" " +
-                "/link /NOENTRY kernel32.lib user32.lib"
-        )
-    } else {
-        // 回退 MinGW
-        commandLine(
-            "g++", "-shared", "-o", darkModeOut.absolutePath,
-            darkModeSrc.absolutePath, "-lkernel32", "-luser32"
-        )
-    }
-}
-
-// 开发运行（:desktop:run）时把 DLL 目录并入 java.library.path，并保留 JDK bin（jawt 等原生库）
-tasks.withType<JavaExec> {
-    if (!isMac) {
-        dependsOn(compileDarkMode)
-        val jvmBin = File(System.getProperty("java.home"), "bin").absolutePath
-        systemProperty("java.library.path", "${nativeOutDir.absolutePath}${File.pathSeparator}$jvmBin")
-    }
-}
-
-// 收集运行时依赖 jar 路径（供便携版 app-image 打包）
-tasks.register("printRuntimeClasspath") {
-    doLast {
-        val cp = configurations.runtimeClasspath.get().files
-            .joinToString(";") { it.absolutePath }
-        println("RUNTIME_CP=$cp")
-    }
-}
-
-// 导出全部运行时依赖 jar 到 build/exportLibs（供便携版打包脚本使用，规避 gradle 缓存路径漂移）
-// ★ 排除 jcef 原生包：发布包改用它重打出来的 jcef-natives.tar.gz（见 JcefNativesPacker），
-//   开发运行（:desktop:run）仍直接从运行时 classpath 取该 jar，不受影响。
-tasks.register<Sync>("exportRuntimeLibs") {
-    from(configurations.runtimeClasspath) { exclude("jcef-natives-*.jar") }
-    into(layout.projectDirectory.dir("build/exportLibs"))
-}
-
-// 单独导出 jcef 原生包，供打包脚本重打成 tar.gz
-tasks.register<Sync>("exportJcefNatives") {
-    from(configurations.runtimeClasspath) { include("jcef-natives-*.jar") }
-    into(layout.projectDirectory.dir("build/jcefNatives"))
 }
 
 compose.desktop {

@@ -36,7 +36,7 @@ Range 分片并发 + 断点续传，B 站高清自动合轨。
 也支持**磁力 / BT 种子 / ed2k** 等 P2P 链接下载。
 网盘与视频平台都支持多账号（主账号 / 备注），登录凭证加密存本机，并可导出加密备份换机恢复。
 
-相比 Windows 版，这里改用 macOS 自己的机制：程序坞进度条与速度角标、菜单栏图标、访达、钥匙串，以及 Homebrew 安装的 FFmpeg。
+相比 Windows 版，这里改用 macOS 自己的机制：系统 WebKit、程序坞进度条与速度角标、菜单栏图标、访达、钥匙串，以及 Homebrew 安装的 FFmpeg。
 
 ## 安装
 
@@ -136,6 +136,7 @@ brew install ffmpeg
 ## 与 Windows 版的差异
 
 - 「检查更新」查询本仓库的 [Releases](https://github.com/0xSelenicDove/YunX-Desktop/releases)，下载 `.dmg` 后手动替换旧版本
+- 登录网页和抖音解析使用系统自带的 WebKit，应用不附带 Chromium
 - FFmpeg 不在应用内下载，改用 Homebrew / MacPorts 安装的版本；ffplay 在独立窗口播放
 - 没有「下载完成后关机」、「应用目录」储存位置和自定义窗口位置
 - 下载不会覆盖同名的已有文件，会另存为带时间戳的名字
@@ -161,11 +162,11 @@ brew install ffmpeg
 3. 网盘分享会进入文件浏览页，视频链接会进入结果页（可选清晰度 / 图集 / 预览）
 4. 在「下载」页查看进度，支持暂停 / 继续 / 删除 / 打开；进度同步显示在程序坞图标上
 
-应用数据保存在 `~/.yunx-desktop`。其余设置项见 **[使用说明](docs/USAGE.md)**（上游文档，按 Windows 版编写）。
+应用数据保存在 `~/.yunx-desktop`，内嵌浏览器的 Cookie 和网页数据由系统保存在 `~/Library/WebKit/com.yunx.desktop` 和 `~/Library/HTTPStorages`。其余设置项见 **[使用说明](docs/USAGE.md)**（上游文档，按 Windows 版编写）。
 
 ## 构建
 
-需要 Apple 芯片的 Mac 和 JDK 17；打包需要支持 jpackage 的发行版，例如 Eclipse Temurin 17。
+需要 Apple 芯片的 Mac、Xcode 命令行工具（`xcode-select --install`）和 JDK 17；打包需要支持 jpackage 的发行版，例如 Eclipse Temurin 17。
 
 ```sh
 git clone https://github.com/0xSelenicDove/YunX-Desktop.git
@@ -199,6 +200,20 @@ Firefox 不加密，不会询问。
 </details>
 
 <details>
+<summary><b>登录网页一直是白的？</b></summary>
+
+部分网站加载较慢（例如 139 网盘），请稍等片刻。仍打不开时，可以改用「自动导入浏览器 Cookie」或「手动粘贴」。
+
+</details>
+
+<details>
+<summary><b>从 1.3.4-macos.2 或更早的版本更新后，<code>~/.yunx-desktop/cache</code> 里还有几百 MB？</b></summary>
+
+那是旧版附带的 Chromium，新版不再使用。退出云析后，可以删除其中名字以 `jcef` 开头的文件夹，已保存的账号不受影响。
+
+</details>
+
+<details>
 <summary><b>百度网盘下载 / 转存不了？</b></summary>
 
 账号被风控了，详见安卓版 issue #9。
@@ -227,7 +242,7 @@ Firefox 不加密，不会询问。
 
 ## 文档
 
-除「构建与打包」的 macOS 一节外，以下文档来自上游，按 Windows 版编写。
+除「构建与打包」外，以下文档来自上游，按 Windows 版编写。
 
 | 文档                              | 内容                             |
 | ------------------------------- | ------------------------------ |
