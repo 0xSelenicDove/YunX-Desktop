@@ -45,48 +45,32 @@ import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.awt.SwingPanel
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.yunx.app.data.network.XunleiWebCredential
-import com.yunx.app.ui.jcef.JcefHolder
+import com.yunx.app.ui.browser.BrowserEngine
+import com.yunx.app.ui.browser.EmbeddedBrowserView
 import com.yunx.app.ui.viewmodel.XunleiAccountViewModel
 import com.yunx.app.util.DesktopActions
 import com.yunx.app.util.Log
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
-import kotlinx.coroutines.withContext
-import org.cef.CefClient
-import org.cef.browser.CefBrowser
-import org.cef.callback.CefCookieVisitor
-import org.cef.misc.BoolRef
-import org.cef.network.CefCookie
-import org.cef.network.CefCookieManager
-import java.awt.BorderLayout
-import javax.swing.JPanel
-import javax.swing.SwingUtilities
 
 private const val TAG = "YunX-XunleiWebLogin"
 
 /** 自动检测轮询间隔 */
 private const val POLL_INTERVAL_MS = 2_000L
 
-/** 注入脚本后给页面写 Cookie 一点时间，再读回 */
-private const val COOKIE_SETTLE_MS = 400L
-
 /** 同一份凭据校验失败后，间隔多久才允许用相同凭据重试（网络闪断恢复后能自动补登） */
 private const val SAME_CREDENTIAL_RETRY_MS = 10_000L
 
 /**
  * 迅雷网页登录页（桌面版）：
- * 在内嵌 JCEF 里打开 pan.xunlei.com，由官网页面自己完成登录（扫码 / 账号密码 / 验证码都行）。
+ * 在内嵌浏览器里打开 pan.xunlei.com，由官网页面自己完成登录（扫码 / 账号密码 / 验证码都行）。
  *
- * 桌面 JCEF **拿不到 executeJavaScript 的返回值**，所以采用「Cookie 桥」：轮询注入一段 JS，
- * 把 localStorage 里的网页凭据（credentials_<clientId>，含 deviceid / captcha 补全）分片写进
- * `yunx_xl_cred_*` Cookie，再从全局 Cookie 管理器读回、解析、打一次真实云盘接口校验后落库。
- * 页面改版或桥接失败时，底部「手动粘贴」可贴 localStorage 原文 / 裸 access_token（[XunleiWebCredential.parse]）。
+ * 轮询读取页面 localStorage 里的网页凭据（见 [readXunleiCredential]），解析后打一次真实云盘接口校验再落库。
+ * 页面改版或读取失败时，底部「手动粘贴」可贴 localStorage 原文 / 裸 access_token（[XunleiWebCredential.parse]）。
  */
 @Composable
 fun XunleiWebLoginScreen(
@@ -95,83 +79,55 @@ fun XunleiWebLoginScreen(
     onSaved: () -> Unit
 ) {
     val scope = rememberCoroutineScope()
-    val ready = JcefHolder.browserReady
+    val ready = BrowserEngine.isReady
     var saving by remember { mutableStateOf(false) }
     var pasteDialog by remember { mutableStateOf(false) }
     var pasteInput by remember { mutableStateOf("") }
     var savingManual by remember { mutableStateOf(false) }
 
     // JCEF 未就绪（上次失败）时再触发一次后台初始化；成功后 ready 翻转 → 重建浏览器
-    LaunchedEffect(Unit) { JcefHolder.initInBackground() }
+    LaunchedEffect(Unit) { BrowserEngine.initInBackground() }
 
-    val app = if (ready) JcefHolder.app() else null
-    val browserHolder = remember(ready) {
-        if (app == null) null
-        else runCatching {
-            val client: CefClient = app.createClient()
-            val browser: CefBrowser = client.createBrowser(XunleiWebCredential.LOGIN_URL, false, false)
-            BrowserHolder(client, browser)
-        }.onFailure { Log.e(TAG, "create browser failed", it) }.getOrNull()
+    val browser = remember(ready) {
+        runCatching { BrowserEngine.open(XunleiWebCredential.LOGIN_URL) }
+            .onFailure { Log.e(TAG, "create browser failed", it) }
+            .getOrNull()
     }
 
-    DisposableEffect(browserHolder) {
+    DisposableEffect(browser) {
         onDispose {
             Log.d(TAG, "web login 页面销毁，关闭内嵌浏览器")
-            runCatching { browserHolder?.browser?.close(true) }
-            runCatching { browserHolder?.client?.dispose() }
+            browser?.close()
         }
     }
 
-    LaunchedEffect(browserHolder) {
+    LaunchedEffect(browser) {
         Log.d(
             TAG,
-            "web login 页面就绪：jcefReady=$ready app=${app != null} browser=${browserHolder != null} " +
+            "web login 页面就绪：engineReady=$ready browser=${browser != null} " +
                 "添加账号=${viewModel.isAddingAccount}"
         )
-        val holder = browserHolder ?: return@LaunchedEffect
+        val page = browser ?: return@LaunchedEffect
         // ★「添加账号」：只清 Cookie 不够 —— 网页把 refresh_token 也写在 localStorage 里，
         //   页面一加载就会静默登回旧账号（表现就是「登录页一闪就关 / 加的还是原来那个」）。
         //   这里把网页自己保存的凭据一并删掉再刷新，页面才会停在登录态。
         if (!viewModel.isAddingAccount) return@LaunchedEffect
         delay(800)
-        runCatching {
-            SwingUtilities.invokeLater {
-                runCatching {
-                    holder.browser.executeJavaScript(
-                        XunleiWebCredential.CLEAR_SESSION_SCRIPT,
-                        XunleiWebCredential.LOGIN_URL,
-                        0
-                    )
-                }
-                Log.d(TAG, "已清除网页登录态（localStorage 凭据），准备新账号登录")
-            }
-        }
+        page.runScript(XunleiWebCredential.CLEAR_SESSION_SCRIPT)
+        Log.d(TAG, "已清除网页登录态（localStorage 凭据），准备新账号登录")
         delay(300)
-        runCatching { SwingUtilities.invokeLater { runCatching { holder.browser.reload() } } }
+        page.reload()
     }
 
-    // 自动检测：注入 Cookie 桥 → 读回凭据 → 校验落库（同一份凭据失败后短暂冷却再试）
-    LaunchedEffect(browserHolder) {
-        val holder = browserHolder ?: return@LaunchedEffect
+    // 自动检测：读取网页凭据 → 校验落库（同一份凭据失败后短暂冷却再试）
+    LaunchedEffect(browser) {
+        val page = browser ?: return@LaunchedEffect
         var lastFailed = ""
         var lastFailedTs = 0L
         while (true) {
             delay(POLL_INTERVAL_MS)
             if (saving) continue
-            runCatching {
-                SwingUtilities.invokeLater {
-                    holder.browser.executeJavaScript(
-                        XunleiWebCredential.COOKIE_BRIDGE_SCRIPT,
-                        XunleiWebCredential.LOGIN_URL,
-                        0
-                    )
-                }
-            }
-            delay(COOKIE_SETTLE_MS)
-            // 只从可信域名（*.xunlei.com / https）读取登录态，避免页面被跳到别的站点时误读
-            val currentUrl = runCatching { holder.browser.url }.getOrNull()
-            if (!XunleiWebCredential.isTrustedUrl(currentUrl)) continue
-            val raw = withContext(Dispatchers.IO) { collectWebCredential() }
+            val raw = readXunleiCredential(page)
             if (raw.isNullOrBlank() || XunleiWebCredential.parse(raw) == null) continue
             val now = System.currentTimeMillis()
             if (raw == lastFailed && now - lastFailedTs < SAME_CREDENTIAL_RETRY_MS) continue
@@ -230,7 +186,7 @@ fun XunleiWebLoginScreen(
                     } else {
                         Icon(Icons.Outlined.Wifi, contentDescription = null, tint = MaterialTheme.colorScheme.onSurfaceVariant)
                         Text(
-                            text = if (browserHolder == null) "内嵌浏览器初始化中…" else "请在下方网页中登录，登录成功后自动识别",
+                            text = if (browser == null) "内嵌浏览器初始化中…" else "请在下方网页中登录，登录成功后自动识别",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                             modifier = Modifier.weight(1f)
@@ -241,33 +197,8 @@ fun XunleiWebLoginScreen(
 
             // 内嵌浏览器区域
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                if (browserHolder != null) {
-                    SwingPanel(
-                        factory = {
-                            object : JPanel(BorderLayout()) {
-                                override fun doLayout() {
-                                    super.doLayout()
-                                    val canvas = browserHolder.browser.uiComponent
-                                    if (canvas.width != width || canvas.height != height ||
-                                        canvas.x != 0 || canvas.y != 0
-                                    ) {
-                                        canvas.setBounds(0, 0, width, height)
-                                    }
-                                }
-                            }.apply {
-                                background = java.awt.Color.WHITE
-                                add(browserHolder.browser.uiComponent, BorderLayout.CENTER)
-                                addComponentListener(object : java.awt.event.ComponentAdapter() {
-                                    override fun componentResized(e: java.awt.event.ComponentEvent) {
-                                        browserHolder.browser.uiComponent.setBounds(0, 0, width, height)
-                                    }
-                                })
-                                SwingUtilities.invokeLater { validate() }
-                            }
-                        },
-                        modifier = Modifier.fillMaxSize(),
-                        background = Color.White
-                    )
+                if (browser != null) {
+                    EmbeddedBrowserView(browser, covered = pasteDialog, Modifier.fillMaxSize())
                 } else {
                     Box(modifier = Modifier.fillMaxSize().padding(24.dp), contentAlignment = Alignment.Center) {
                         Text("内嵌浏览器不可用，请使用下方「手动粘贴登录凭据」", style = MaterialTheme.typography.bodyLarge)
@@ -382,40 +313,4 @@ fun XunleiWebLoginScreen(
             }
         }
     }
-}
-
-private class BrowserHolder(val client: CefClient, val browser: CefBrowser)
-
-/**
- * 从全局 Cookie 管理器读回 `yunx_xl_cred_*` 分片并拼成完整凭据（URL 解码后即 localStorage 原文 JSON）。
- * 未登录 / 页面尚未写入 / 分片不完整时返回 null，由轮询继续等待。
- */
-private fun collectWebCredential(): String? {
-    return runCatching {
-        val manager = CefCookieManager.getGlobalManager()
-        val map = java.util.concurrent.ConcurrentHashMap<String, String>()
-        manager.visitAllCookies(object : CefCookieVisitor {
-            override fun visit(cookie: CefCookie, count: Int, total: Int, delete: BoolRef): Boolean {
-                val domain = cookie.domain ?: ""
-                val name = cookie.name ?: ""
-                if (domain.contains("xunlei.com") &&
-                    (name.startsWith(XunleiWebCredential.CRED_COOKIE_PREFIX) ||
-                        name == XunleiWebCredential.CRED_COOKIE_COUNT)
-                ) {
-                    map[name] = cookie.value ?: ""
-                }
-                return true
-            }
-        })
-        // visitAllCookies 回调在 CEF IO 线程异步执行，等它写完容器
-        Thread.sleep(300)
-        val count = map[XunleiWebCredential.CRED_COOKIE_COUNT]?.trim()?.toIntOrNull()
-        if (count == null || count <= 0 || count > 64) {
-            null
-        } else {
-            val parts = (0 until count).map { map["${XunleiWebCredential.CRED_COOKIE_PREFIX}$it"] }
-            if (parts.any { it == null }) null
-            else java.net.URLDecoder.decode(parts.joinToString(""), "UTF-8")
-        }
-    }.getOrNull()
 }

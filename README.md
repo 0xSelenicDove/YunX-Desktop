@@ -119,7 +119,7 @@ brew install ffmpeg
 
 - **程序坞进度** —— 程序坞图标上直接显示下载进度条和实时速度（速度角标需在系统设置里允许 YunX-Desktop 的通知角标）
 
-- **多种登录方式** —— 内嵌 Chromium 登录 / 一键导入本机浏览器 Cookie（Firefox / Chrome / Edge / Brave / Vivaldi / Opera）/ 手动粘贴 Cookie；GitHub 请使用 Personal Access Token（浏览器登录目前只对本仓库所有者的账号开放）
+- **多种登录方式** —— 内嵌浏览器登录（系统 WebKit）/ 一键导入本机浏览器 Cookie（Firefox / Chrome / Edge / Brave / Vivaldi / Opera）/ 手动粘贴 Cookie；GitHub 请使用 Personal Access Token（浏览器登录目前只对本仓库所有者的账号开放）
 
 - **macOS 系统集成** —— 菜单栏图标、原生文件对话框、在访达中显示、下载时阻止休眠、剪贴板分享链接检测；凭证主密钥可存入钥匙串
 
@@ -148,7 +148,7 @@ brew install ffmpeg
 | UI          | Compose Multiplatform（Desktop）+ Material 3         |
 | 持久化         | `sqlite-jdbc`（SQLite）+ `java.util.prefs`           |
 | 网络          | OkHttp 4.12.0（请求 + 分片下载）                           |
-| 内嵌浏览器       | JCEF 152（Chromium）                                 |
+| 内嵌浏览器       | 系统 WebKit（WKWebView）                               |
 | 视频预览        | ffplay（FFmpeg 套件，边下边播）+ JavaFX Media（兜底）        |
 | 原生桥接        | JNA（AppKit / IOKit / Security.framework）           |
 | 构建分发        | Gradle + jlink + jpackage                          |

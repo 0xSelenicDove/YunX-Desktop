@@ -42,7 +42,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.unit.dp
 import com.yunx.app.ui.SnackbarController
-import com.yunx.app.ui.jcef.JcefHolder
+import com.yunx.app.ui.browser.BrowserEngine
 import com.yunx.app.ui.GlobalSnackbarHost
 import com.yunx.app.util.DesktopActions
 import kotlinx.coroutines.launch
@@ -71,8 +71,8 @@ fun CookieLoginContent(
 
     LaunchedEffect(Unit) { showTutorial = true }
     // JCEF 未就绪（未完成或上次失败）时再次触发后台初始化；
-    // 成功后 JcefHolder.browserReady 翻转，登录页自动切回内嵌浏览器模式
-    LaunchedEffect(Unit) { JcefHolder.initInBackground() }
+    // 成功后 BrowserEngine.isReady 翻转，登录页自动切回内嵌浏览器模式
+    LaunchedEffect(Unit) { BrowserEngine.initInBackground() }
 
     BackHandler(enabled = !isSaving) { onBack() }
 

@@ -401,7 +401,11 @@ fun StorageSettingsPanel(
                     SectionCard(
                         icon = { Icon(Icons.Outlined.Folder, contentDescription = null) },
                         title = "下载缓存目录",
-                        subtitle = "下载分片、合并临时文件与内嵌浏览器数据（含网页版登录态，约 200MB Chromium 解包）"
+                        subtitle = if (MacKeychain.isMac) {
+                            "下载分片与合并临时文件"
+                        } else {
+                            "下载分片、合并临时文件与内嵌浏览器数据（含网页版登录态，约 200MB Chromium 解包）"
+                        }
                     ) {
                         PresetChips(
                             configured = configuredCacheDir,

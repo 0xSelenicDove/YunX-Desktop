@@ -118,7 +118,6 @@ import com.yunx.app.data.repository.UCResolveRepository
 import com.yunx.app.data.repository.XunleiAccountRepository
 import com.yunx.app.data.repository.XunleiResolveRepository
 import com.yunx.app.ui.clipboard.ClipboardLinkController
-import com.yunx.app.ui.jcef.JcefHolder
 import com.yunx.app.ui.clipboard.ClipboardLinkDetector
 import com.yunx.app.ui.clipboard.ClipboardLinkPopup
 import com.yunx.app.ui.components.BrowserHookController
@@ -363,7 +362,7 @@ fun MainScreen(
     }
 
     // 监听关闭请求信号（窗口 X）与 macOS 的退出请求（⌘Q）
-    val quitRequested = JcefHolder.quitRequested
+    val quitRequested = QuitRequest.isPending
     LaunchedEffect(closeRequested, quitRequested) {
         if (!closeRequested && !quitRequested) return@LaunchedEffect
         // ⌘Q 就是「退出」：不询问、也不最小化到托盘，只有下载未完成时才确认
@@ -389,7 +388,7 @@ fun MainScreen(
             }
         }
         onCloseHandled()
-        JcefHolder.onQuitHandled()
+        QuitRequest.onHandled()
     }
 
     val viewModel: QuarkAccountViewModel = viewModel(

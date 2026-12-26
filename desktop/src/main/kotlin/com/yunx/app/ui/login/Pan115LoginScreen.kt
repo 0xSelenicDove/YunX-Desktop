@@ -6,7 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.yunx.app.data.network.Pan115Constants
-import com.yunx.app.ui.jcef.JcefHolder
+import com.yunx.app.ui.browser.BrowserEngine
 import com.yunx.app.ui.jcef.JcefLoginPane
 import com.yunx.app.ui.viewmodel.Pan115AccountViewModel
 
@@ -24,7 +24,7 @@ fun Pan115LoginScreen(
 ) {
     // JCEF 可用时用内嵌浏览器；用户可手动切到粘贴模式
     var pasteMode by remember { mutableStateOf(false) }
-    val useBrowser = JcefHolder.isAvailable() && !pasteMode
+    val useBrowser = BrowserEngine.isReady && !pasteMode
 
     // 统一保存入口：过滤出 115 需要的会话 Cookie 字段再落库
     val save: suspend (String) -> Boolean = { raw ->

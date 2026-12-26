@@ -6,7 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.yunx.app.data.network.C139Constants
-import com.yunx.app.ui.jcef.JcefHolder
+import com.yunx.app.ui.browser.BrowserEngine
 import com.yunx.app.ui.jcef.JcefLoginPane
 import com.yunx.app.ui.viewmodel.C139AccountViewModel
 
@@ -22,7 +22,7 @@ fun C139LoginScreen(
 ) {
     // CEF 后台初始化：browserReady 变化时自动切换浏览器模式；用户可手动切粘贴模式
     var pasteMode by remember { mutableStateOf(false) }
-    val useBrowser = JcefHolder.isAvailable() && !pasteMode
+    val useBrowser = BrowserEngine.isReady && !pasteMode
     if (useBrowser) {
         JcefLoginPane(
             loginUrl = C139Constants.LOGIN_URL,

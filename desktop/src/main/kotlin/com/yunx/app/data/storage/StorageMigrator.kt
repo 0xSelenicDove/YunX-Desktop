@@ -96,7 +96,7 @@ object StorageMigrator {
      * - `jcef-bundle`：内嵌 Chromium 的解包产物（~200MB），jcefmaven 在找不到时会重新解包 ——
      *   拷贝这棵正被 CEF 占用的树最容易残缺（残缺的 bundle 比没有更糟），交给它自己重建更可靠。
      *   而**登录态在 `jcef/`**（root_cache_path），仍会照常搬过去，所以网页登录不会掉。
-     * - 按前缀匹配：macOS 的目录名带 CEF 版本（如 `jcef-bundle-macos-152`，见 JcefHolder）。
+     * - 按前缀匹配：旧版 macOS 应用（改用系统 WebKit 之前）留下的目录名带 CEF 版本，如 `jcef-bundle-macos-152`。
      */
     private const val JCEF_BUNDLE_PREFIX = "jcef-bundle"
 

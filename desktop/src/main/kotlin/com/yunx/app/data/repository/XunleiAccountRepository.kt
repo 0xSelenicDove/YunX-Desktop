@@ -10,7 +10,7 @@ import com.yunx.app.data.network.WebCaptchaInit
 import com.yunx.app.data.network.XunleiApi
 import com.yunx.app.data.network.XunleiLoginStep
 import com.yunx.app.data.network.XunleiWebCredential
-import com.yunx.app.data.network.video.HeadlessWebView
+import com.yunx.app.data.network.video.HiddenPage
 import com.yunx.app.util.CookieCleaner
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.sync.Mutex
@@ -169,7 +169,7 @@ class XunleiAccountRepository(
         val acc = dao.getAccount() ?: return false
         if (acc.authType != XunleiWebCredential.AUTH_TYPE) return false
         return mutex.withLock {
-            val raw = HeadlessWebView.loadAndExtract(
+            val raw = HiddenPage.loadAndExtract(
                 url = XunleiWebCredential.LOGIN_URL,
                 userAgent = XunleiWebCredential.DESKTOP_UA,
                 readyCheckJs = XunleiWebCredential.REFRESH_READY_JS,
