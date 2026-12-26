@@ -53,10 +53,22 @@ object TrayManager {
                 }
             })
         }
-        runCatching {
-            SystemTray.getSystemTray().add(icon)
-            trayIcon = icon
-        }
+        add(icon)
+    }
+
+    /** 安装 macOS 菜单栏图标（原生菜单，见 [MacMenuBarIcon]） */
+    fun installMac(onShow: () -> Unit, onQuit: () -> Unit) {
+        if (!SystemTray.isSupported()) return
+        if (trayIcon != null) uninstall()
+        runCatching { MacMenuBarIcon.create(onShow, onQuit) }
+            .onSuccess(::add)
+            .onFailure { Log.w("YunX-Tray", "创建菜单栏图标失败：${it.message}") }
+    }
+
+    private fun add(icon: TrayIcon) {
+        runCatching { SystemTray.getSystemTray().add(icon) }
+            .onSuccess { trayIcon = icon }
+            .onFailure { Log.w("YunX-Tray", "安装托盘图标失败：${it.message}") }
     }
 
     /** 移除托盘图标 */

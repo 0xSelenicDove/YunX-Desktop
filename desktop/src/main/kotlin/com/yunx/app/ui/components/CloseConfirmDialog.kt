@@ -76,9 +76,9 @@ fun CloseConfirmDialog(
                 Spacer(modifier = Modifier.height(16.dp))
 
                 val options = if (hasActiveDownloads) {
-                    listOf(CloseChoice.TRAY to "最小化到系统托盘（继续下载）", CloseChoice.EXIT to "仍然退出（停止下载）")
+                    listOf(CloseChoice.TRAY to "隐藏到菜单栏（继续下载）", CloseChoice.EXIT to "仍然退出（停止下载）")
                 } else {
-                    listOf(CloseChoice.EXIT to "退出应用", CloseChoice.TRAY to "最小化到系统托盘")
+                    listOf(CloseChoice.EXIT to "退出应用", CloseChoice.TRAY to "隐藏到菜单栏")
                 }
 
                 options.forEach { (choice, label) ->

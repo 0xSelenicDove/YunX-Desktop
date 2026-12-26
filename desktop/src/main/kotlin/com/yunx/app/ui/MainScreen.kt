@@ -357,7 +357,7 @@ fun MainScreen(
     val minimizeToTray: () -> Unit = {
         // 委托给 Main.kt 的实现（含关闭请求抑制，避免 hide 触发 onCloseRequest 重跑）
         onMinimizeToTray()
-        TrayManager.showNotification("云析", "已最小化到系统托盘，下载仍在后台继续")
+        TrayManager.showNotification("云析", "已隐藏到菜单栏，下载仍在后台继续")
     }
 
     // 监听关闭请求信号（窗口 X）与 macOS 的退出请求（⌘Q）

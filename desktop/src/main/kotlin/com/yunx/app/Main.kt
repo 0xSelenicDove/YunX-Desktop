@@ -285,6 +285,13 @@ fun main(args: Array<String>) {
             }
             // 系统托盘：JNA 调 Win32 TrackPopupMenu（原生菜单，中文正常，暗色跟随系统）
             androidx.compose.runtime.LaunchedEffect(Unit) {
+                if (com.yunx.app.data.security.MacKeychain.isMac) {
+                    TrayManager.installMac(
+                        onShow = { DesktopActions.bringWindowToFront(mainWindow) },
+                        onQuit = { JcefHolder.requestQuit() }
+                    )
+                    return@LaunchedEffect
+                }
                 TrayManager.loadTrayIcon()?.let { icon ->
                     TrayManager.install(
                         image = icon,

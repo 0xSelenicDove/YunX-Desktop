@@ -49,6 +49,11 @@ object JcefHolder {
     var quitRequested by mutableStateOf(false)
         private set
 
+    /** 菜单栏图标的「退出」：与 ⌘Q 走同一流程（下载未完成时会先确认） */
+    fun requestQuit() {
+        quitRequested = true
+    }
+
     fun onQuitHandled() {
         quitRequested = false
     }
@@ -78,7 +83,7 @@ object JcefHolder {
                     val installDir = File(AppContext.cacheDir, bundleName)
                     builder.setInstallDir(installDir)
                     if (System.getProperty("os.name").startsWith("Mac")) {
-                        builder.setAppHandler(QuitRequestHandler { quitRequested = true })
+                        builder.setAppHandler(QuitRequestHandler { requestQuit() })
                         // jcefmaven prepends the helper as main-bundle-path. Override it with
                         // the actual signed app bundle so Chromium validates the correct Info.plist.
                         System.getProperty("jpackage.app-path")?.let { executable ->

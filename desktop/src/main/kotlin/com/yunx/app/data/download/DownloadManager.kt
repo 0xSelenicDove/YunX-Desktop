@@ -6,7 +6,7 @@ import com.yunx.app.util.DesktopActions
 import com.yunx.app.util.DiagnosticLog
 import com.yunx.app.util.Log
 import com.yunx.app.util.LogRedactor
-import com.yunx.app.util.WindowsKeepAwake
+import com.yunx.app.util.KeepAwake
 import com.yunx.app.util.DockProgress
 import com.yunx.app.util.WindowsToastNotifier
 import com.yunx.app.data.db.DownloadTaskDao
@@ -1034,10 +1034,10 @@ class DownloadManager(
         }
     }
 
-    /** 任务开始/结束计数 + Windows 系统集成（阻止休眠 / 通知中心进度） */
+    /** 任务开始/结束计数 + 系统集成（阻止休眠 / 下载进度） */
     private suspend fun onTaskStarted(id: Long) {
         activeTaskCount.getAndIncrement()
-        if (keepAwakeProvider()) WindowsKeepAwake.acquire()
+        if (keepAwakeProvider()) KeepAwake.acquire()
         WindowsToastNotifier.sessionStart()
         DockProgress.sessionStart()
     }
@@ -1046,7 +1046,7 @@ class DownloadManager(
         toastMeta.remove(id)
         if (activeTaskCount.decrementAndGet() <= 0) {
             activeTaskCount.set(0)
-            WindowsKeepAwake.release()
+            KeepAwake.release()
             WindowsToastNotifier.sessionEnd()
             DockProgress.sessionEnd()
         }
