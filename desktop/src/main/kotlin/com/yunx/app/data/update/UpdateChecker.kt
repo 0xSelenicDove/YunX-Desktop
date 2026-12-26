@@ -26,6 +26,9 @@ object UpdateChecker {
     /** 当前系统的安装包发布在哪个仓库 */
     internal fun releaseRepo(isMac: Boolean = MacKeychain.isMac): String = if (isMac) MAC_REPO else UPSTREAM_REPO
 
+    /** 当前系统版本的仓库主页（关于页、引导页的仓库入口） */
+    fun repoUrl(isMac: Boolean = MacKeychain.isMac): String = "https://github.com/${releaseRepo(isMac)}"
+
     private val RELEASES_LATEST_URL = "https://api.github.com/repos/${releaseRepo()}/releases/latest"
 
     /** Release 列表（按发布时间倒序，含 Pre-release）：开启「接受预发布版更新」时用它取最新一条 */
@@ -33,7 +36,7 @@ object UpdateChecker {
 
     private const val TAG = "YunX-Update"
 
-    fun releasePageUrl(tag: String): String = "https://github.com/${releaseRepo()}/releases/tag/$tag"
+    fun releasePageUrl(tag: String): String = "${repoUrl()}/releases/tag/$tag"
 
     /** GitHub 下载加速镜像站前缀（国内直连 GitHub 慢/失败时的兜底下载通道） */
     const val MIRROR_PREFIX = "https://cdn.gh-proxy.org/"
@@ -210,12 +213,19 @@ object UpdateChecker {
 
     fun currentVersion(): String = versionName()
 
-    /** macOS 版带构建序号（如 1.3.4-macos.2），与发布标签一致，同一版本号的新构建才能被检测到 */
+    /**
+     * macOS 版的版本名，与发布标签一致：首个构建不带序号（1.3.5-macos），
+     * 同一版本号再次发布时带序号（1.3.5-macos.2），这样新构建才能被检测到。
+     */
     internal fun versionName(
         version: String = PC_VERSION,
         macBuild: Int = APP_MAC_BUILD,
         isMac: Boolean = MacKeychain.isMac
-    ): String = if (isMac) "$version-macos.$macBuild" else version
+    ): String = when {
+        !isMac -> version
+        macBuild > 1 -> "$version-macos.$macBuild"
+        else -> "$version-macos"
+    }
 
     /**
      * 请求 GitHub 最新 Release。

@@ -21,8 +21,11 @@ Windows 版的源码和打包脚本请见上游 [tidain/YunX-Desktop](https://gi
 ```
 1.3.1            ← 第一行：版本号（必填）
 Beta=0           ← 第二行：Beta=1 预览版 / Beta=0 正式版（缺省 = 正式版）
-Mac=2            ← macOS 版构建序号；发布标签须为 v<版本号>-macos.<序号>，每次发布 macOS 版都要加 1
 ```
+
+macOS 版的发布标签为 `v<版本号>-macos`，例如 `v1.3.5-macos`。如果同一版本号要再发一次 macOS 版，
+在 `version.txt` 加一行 `Mac=2`（之后依次加 1），标签相应为 `v1.3.5-macos.2`，否则已安装的用户收不到更新；
+升到新版本号时删掉这一行。
 
 第二行写 `Beta=1` 时，构建出的 `APP_IS_PREVIEW = true`，关于页版本号旁会显示**黄色 Beta 标记**。
 jpackage 只用第一行作为版本号。
