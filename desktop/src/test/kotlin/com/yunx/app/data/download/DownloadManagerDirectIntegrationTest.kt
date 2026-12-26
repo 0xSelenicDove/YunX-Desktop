@@ -245,6 +245,27 @@ class DownloadManagerDirectIntegrationTest {
     }
 
     @Test
+    fun neverReplacesASmallerFileWithTheSameName() = runBlocking {
+        // 同名且更小的文件可能是用户自己的，无法证明是本应用的残片：三种写入模式都必须保留它
+        val modes = listOf(false to false, true to false, false to true)
+        for ((index, mode) in modes.withIndex()) {
+            val mine = File(saveDir, "report-$index.bin").apply { writeText("my own file") }
+            val dao = MemoryDownloadTaskDao()
+            val manager = newManager(dao, threads = if (mode.first) 1 else 4, single = mode.first, multi = mode.second)
+            val id = manager.enqueue(
+                url = server.url("/file").toString(),
+                fileName = mine.name,
+                size = data.size.toLong(),
+                saveDir = saveDir.absolutePath
+            )
+            awaitCompleted(dao, id)
+
+            assertEquals("模式 $mode 覆盖了用户文件", "my own file", mine.readText())
+            assertArrayEquals(data, File(dao.get(id)!!.savePath).readBytes())
+        }
+    }
+
+    @Test
     fun derivesFolderRelativeNameFromSavePath() {
         val base = File("build/grouping-test").apply {
             deleteRecursively()
