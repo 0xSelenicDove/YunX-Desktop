@@ -17,9 +17,15 @@ import java.util.concurrent.TimeUnit
 import kotlin.coroutines.resume
 import kotlin.coroutines.resumeWithException
 
-/** GitHub's public-client device flow. No client secret, cookies, or repository scopes. */
+/**
+ * GitHub App Device Flow 登录（公开客户端，不需要也不内置 client secret）。
+ *
+ * 默认客户端由 [HttpClients.apiClient] 派生，沿用应用的代理设置；去掉拦截器，避免诊断日志记录 device_code；
+ * 禁止重定向，避免登录凭证被带到其它地址。
+ */
 class GitHubDeviceAuth(
-    internal val client: OkHttpClient = OkHttpClient.Builder()
+    internal val client: OkHttpClient = HttpClients.apiClient().newBuilder()
+        .apply { interceptors().clear() }
         .followRedirects(false).followSslRedirects(false)
         .callTimeout(30, TimeUnit.SECONDS).build(),
     private val baseUrl: HttpUrl = "https://github.com/".toHttpUrl(),
@@ -92,9 +98,16 @@ class GitHubDeviceAuth(
         }
 
     companion object {
-        // Public identifier for the fork-owned GitHub App; not a secret.
+        /** 项目 GitHub App 的公开 Client ID（不是密钥）。留空时登录弹窗只提供手动 Token，见 docs/BUILD.md */
         const val CLIENT_ID = "Iv23lionn3rHqrghzMgm"
-        const val INSTALL_URL = "https://github.com/apps/yunx-read-only-selenicdove/installations/new"
+
+        /** GitHub App 的 URL 名称（github.com/apps/ 之后的部分） */
+        const val APP_SLUG = "yunx-read-only-selenicdove"
+
+        const val INSTALL_URL = "https://github.com/apps/$APP_SLUG/installations/new"
         const val VERIFICATION_URL = "https://github.com/login/device"
+
+        /** 是否已配置 GitHub App；未配置时不展示浏览器登录 */
+        val isConfigured: Boolean get() = CLIENT_ID.isNotBlank() && APP_SLUG.isNotBlank()
     }
 }

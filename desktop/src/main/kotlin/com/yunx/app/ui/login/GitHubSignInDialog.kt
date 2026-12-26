@@ -25,7 +25,7 @@ fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
     var busy by remember { mutableStateOf(false) }
     var code by remember { mutableStateOf<GitHubDeviceAuth.DeviceCode?>(null) }
     var error by remember { mutableStateOf<String?>(null) }
-    var manual by remember { mutableStateOf(false) }
+    var manual by remember { mutableStateOf(!GitHubDeviceAuth.isConfigured) }
     var tokenInput by remember { mutableStateOf("") }
 
     fun save(token: String) {
@@ -39,13 +39,15 @@ fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
         title = { Text("登录 GitHub") },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("在浏览器中登录 GitHub 并确认验证码。GitHub App 仅申请仓库内容和元数据的只读权限；私有仓库由你在 GitHub 选择。",
-                    style = MaterialTheme.typography.bodyMedium)
-                TextButton(onClick = { DesktopActions.openUrl(GitHubDeviceAuth.INSTALL_URL) }) {
-                    Text("选择 / 管理可访问的仓库")
+                if (GitHubDeviceAuth.isConfigured) {
+                    Text("在浏览器中登录 GitHub 并确认验证码。GitHub App 仅申请仓库内容和元数据的只读权限；私有仓库由你在 GitHub 选择。",
+                        style = MaterialTheme.typography.bodyMedium)
+                    TextButton(onClick = { DesktopActions.openUrl(GitHubDeviceAuth.INSTALL_URL) }) {
+                        Text("选择 / 管理可访问的仓库")
+                    }
+                    Text("已有旧版登录？请重新登录以切换到 GitHub App。安装后返回这里完成浏览器登录。",
+                        style = MaterialTheme.typography.bodySmall)
                 }
-                Text("已有旧版登录？请重新登录以切换到 GitHub App。安装后返回这里完成浏览器登录。",
-                    style = MaterialTheme.typography.bodySmall)
                 code?.let { device ->
                     Text("请在 GitHub 输入以下验证码：")
                     SelectionContainer {
@@ -61,7 +63,7 @@ fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
                 if (busy) LinearProgressIndicator(Modifier.fillMaxWidth())
                 error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Text("登录凭证会加密保存在本机；过期后可重新登录。", style = MaterialTheme.typography.bodySmall)
-                if (!busy) TextButton(onClick = { manual = !manual; error = null }) {
+                if (!busy && GitHubDeviceAuth.isConfigured) TextButton(onClick = { manual = !manual; error = null }) {
                     Text(if (manual) "返回 GitHub 登录" else "高级：使用 Personal Access Token")
                 }
                 if (manual) {

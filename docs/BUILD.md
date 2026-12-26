@@ -176,32 +176,18 @@ SecItem API 将随机凭证主密钥保存在当前用户的 Keychain，`credent
 仅复制数据库与引用文件不足以在另一台 Mac 恢复账号；换机前应导出应用内的加密账号备份。
 这些档位均不会加密数据库中的文件名、URL 等元数据，SQLCipher 整库加密仍未实现。
 
-## GitHub browser sign-in
+## GitHub 浏览器登录（GitHub App）
 
-The GitHub account card uses GitHub App Device Flow in the system browser.
-The fork-owned app, `yunx-read-only-selenicdove`, requests **Contents: read-only**
-and mandatory **Metadata: read-only**. Install it with **Only select repositories**,
-then sign in from YunX. Existing OAuth users must sign in again to migrate.
-The app registration currently permits installation only on its owner's account.
-Fork maintainers should register their own GitHub App, enable Device Flow, disable
-webhooks, retain expiring user tokens, and replace `CLIENT_ID` and `INSTALL_URL`
-in `GitHubDeviceAuth.kt`. No client secret or private key is bundled or needed
-by the desktop device flow.
+网盘页的 GitHub 卡片支持 GitHub App 的 Device Flow：用户在系统浏览器里确认验证码，应用内不输入 GitHub 密码。
+该功能需要项目维护者注册自己的 GitHub App；未配置时登录弹窗只提供手动 Personal Access Token。
 
-Tokens use the existing encrypted store. Expired tokens require signing in again;
-refresh tokens are not retained. Manual PAT entry remains under Advanced.
-The signed-in home lists repositories accessible to that credential, including
-selected private repositories. Private downloads use GitHub API endpoints directly,
-bypassing mirrors. Download credentials are loaded at request time, never stored
-in task URLs or headers; OkHttp strips Authorization on cross-origin CDN redirects.
-Response and commit-date caches are isolated by credential.
+1. 在 GitHub「Settings → Developer settings → GitHub Apps」新建 App，勾选 **Enable Device Flow**，关闭 Webhook。
+2. 仓库权限只选 **Contents: Read-only**（Metadata: Read-only 会自动附带）。
+3. 「Where can this GitHub App be installed」选择 **Any account**，否则只有 App 所有者能授权私有仓库。
+4. 把公开的 Client ID 和 App 的 URL 名称填入 `GitHubDeviceAuth.kt` 的 `CLIENT_ID` 与 `APP_SLUG`。
+   不需要生成或内置 client secret、私钥。
 
-The OAuth HTTP client retains standard certificate verification, rejects redirects,
-and cancels polling when the dialog closes. Focused checks:
+凭证使用现有的加密存储，过期后需重新登录（不保存 refresh token）。私有仓库下载直接请求 GitHub API，
+不经过镜像；凭证在请求时读取，不写入下载任务的 URL 或请求头。
 
-```sh
-./run.sh :desktop:test --tests '*GitHub*Test'
-```
-
-Service logos are bundled for offline use in both account layouts. Their official
-website sources are listed in `desktop/src/main/resources/drive_logos/SOURCES.md`.
+本 fork 已填入自己的 GitHub App `yunx-read-only-selenicdove`，目前只能安装到 App 所有者的账号。

@@ -21,6 +21,7 @@ import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.async
@@ -59,6 +60,16 @@ import org.json.JSONObject
 import kotlin.coroutines.coroutineContext
 import kotlin.math.ceil
 import kotlin.math.min
+
+/**
+ * DASH 双轨合轨的临时产物文件名。
+ *
+ * 必须带 `.mp4` 后缀：`FfmpegMuxer` 以 `-c copy` 重封装时没有显式传 `-f`，
+ * ffmpeg 完全依赖输出扩展名推断封装格式；`dash_merged_1` 这类无后缀路径会被
+ * 直接判为 `-22 Invalid argument`，导致合轨必然失败。内置 Java 兜底合轨
+ * （[DashMuxer] 用 FileOutputStream 写出）与保存到下载目录都不依赖此后缀。
+ */
+internal fun dashMergedFileName(id: Long): String = "dash_merged_$id.mp4"
 
 /** 实时下载统计（用于 UI 展示速度/剩余时间/线程数） */
 data class DownloadStats(
@@ -322,6 +333,12 @@ private class InflightChunk(val start: Long, val size: Long, val worker: Int) {
  * 不算一次失败重试，避免把任务的 retryCount 消耗掉。
  */
 private class DirectWriteFallbackException(message: String) : Exception(message)
+
+/**
+ * 分片内容 / 合并大小校验失败：分片本身已不可信，重试前必须丢弃分片目录重新下载，
+ * 否则自动重试只会原地反复合并同一批分片，表现为 100% → 归零 → 再 100% 的死循环（#165）。
+ */
+private class ChunkVerificationException(message: String) : IllegalStateException(message)
 
 /**
  * 下载任务管理器：
@@ -1077,8 +1094,15 @@ class DownloadManager(
                         (it.name.startsWith("seg_") && it.name.endsWith(".part"))
                 }
                 ?.sumOf { it.length() } ?: 0L
-            val t = dao.get(id)
-            if (t != null && real > t.downloadedSize) {
+            val t = dao.get(id) ?: return@launch
+            // ★ 已完成/已失败的任务不能被「暂停」覆盖：点击暂停时任务恰好刚收尾，旧逻辑会把
+            //   COMPLETED 改写成 PAUSED，删任务时无法连带删本地文件，重下同名文件就会多出一份（上游 #320）
+            if (t.status == DownloadTaskEntity.STATUS_COMPLETED ||
+                t.status == DownloadTaskEntity.STATUS_FAILED
+            ) {
+                return@launch
+            }
+            if (real > t.downloadedSize) {
                 dao.updateProgress(id, DownloadTaskEntity.STATUS_PAUSED, real, t.totalSize)
             } else {
                 dao.updateStatus(id, DownloadTaskEntity.STATUS_PAUSED)
@@ -1306,6 +1330,13 @@ class DownloadManager(
     /** 转发暂停给引擎 */
     private fun pauseEngineTask(id: Long, engineId: String) {
         scope.launch {
+            // 已完成/已失败的任务不能被「暂停」覆盖（上游 #320）
+            val t = dao.get(id) ?: return@launch
+            if (t.status == DownloadTaskEntity.STATUS_COMPLETED ||
+                t.status == DownloadTaskEntity.STATUS_FAILED
+            ) {
+                return@launch
+            }
             runCatching { withContext(Dispatchers.IO) { GopeedEngine.pauseTask(engineId) } }
                 .onFailure { Log.w(TAG, "引擎暂停失败：${it.message}") }
             dao.updateStatus(id, DownloadTaskEntity.STATUS_PAUSED)
@@ -1387,6 +1418,7 @@ class DownloadManager(
             }
         }
         // 没有可用引擎任务（从未建过 / 已丢失 / 已失败）：按 P2P 重新建一个
+        if (engineId.isNotBlank()) removeStaleEnginePartial(task)
         startViaEngine(
             id = id,
             url = task.url,
@@ -1395,6 +1427,30 @@ class DownloadManager(
             platform = if (isP2P) P2PLink.platformFor(task.url) else task.platform,
             saveDirOverride = task.saveDir
         )
+    }
+
+    /**
+     * 重建引擎任务前，清掉「上次没下完」的同名残片。
+     *
+     * Gopeed 遇到目标文件已存在不会覆盖，而是自动改名（`1.txt` → `1 (1).txt`）。
+     * 断点续传时旧引擎任务的半成品留在原地，任务丢失后重建就会产出第二个文件，
+     * 且旧残片永远残缺。这里只在「长度 < 已知总大小」时删除（明确是不完整半成品），
+     * 完整文件（长度 >= 总大小）一律不碰；总大小未知时同样不删，避免误删用户文件。
+     */
+    private fun removeStaleEnginePartial(task: DownloadTaskEntity) {
+        val total = task.totalSize
+        if (total <= 0) return
+        val safe = DownloadPathPolicy.sanitize(task.fileName, "") ?: return
+        val base = engineBaseDir(effectiveSaveDir(task))
+        val dir = if (safe.relativeDirectory.isBlank()) base else File(base, safe.relativeDirectory)
+        val target = File(dir, safe.fileName)
+        if (!target.isFile) return
+        val len = target.length()
+        if (len <= 0L || len >= total) return
+        if (target.delete()) {
+            Log.w(TAG, "重建引擎任务：已删除上次残留的半成品 ${target.name}（$len/$total 字节）")
+            DownloadDebugLog.record(task.id, "清理半成品", "重建前删除 ${target.name}（$len/$total）")
+        }
     }
 
     /** 转发继续给引擎 */
@@ -1834,6 +1890,16 @@ class DownloadManager(
                 } catch (e: Exception) {
                     // 磁盘空间不足是确定性错误：重试只会继续写盘/继续失败，直接交给 UI 展示原因
                     if (e is DownloadCacheMaintenance.LowDiskSpaceException) throw e
+                    if (e is ChunkVerificationException) {
+                        // 校验失败的分片不可信：丢弃整个分片目录，让下一次重试重新下载，而不是反复合并坏分片
+                        Log.w(TAG, "runTaskWithRetry: id=$id 分片校验失败，丢弃分片目录后重试：${e.message}")
+                        DownloadDebugLog.record(id, "校验失败重下", "丢弃分片目录重新下载：${e.message}")
+                        runCatching { chunkDirOf(id).deleteRecursively() }
+                        taskPartDigests.remove(id)
+                        runCatching {
+                            dao.updateProgress(id, DownloadTaskEntity.STATUS_DOWNLOADING, 0L, dao.get(id)?.totalSize ?: 0L)
+                        }
+                    }
                     attempts++
                     if (isTaskActive() && attempts <= maxRetries) {
                         Log.d(TAG, "runTaskWithRetry: id=$id 失败，自动重试 $attempts/$maxRetries：${e.message}")
@@ -2060,8 +2126,15 @@ class DownloadManager(
                 Log.i(TAG, "runTask: id=$id 线程数已改，沿用旧分片计划续传（chunks=$chunkCount）")
             }
         } else {
-            if (storedPlan.isNotBlank()) {
-                Log.w(TAG, "runTask: id=$id 分片计划不可复用（旧 total=$storedTotal，新 total=$total），清空旧 part 重下")
+            // ★ 计划文件缺失（旧版本残留 / 目录被外部改动）时同样不能沿用目录里的 part/seg：
+            //   它们与本次计划区间必然错位，合并时会多写重复字节 → 「文件大小校验失败」，
+            //   且重试会原地再合并同一批分片，表现为 100% → 归零 → 再 100% 的死循环（#165）
+            val hasResidualChunks = chunkDir.listFiles()?.any {
+                it.name.startsWith("part_") || it.name == "full_single.bin" ||
+                    (it.name.startsWith("seg_") && it.name.endsWith(".part"))
+            } == true || storedPlan.isNotBlank()
+            if (hasResidualChunks) {
+                Log.w(TAG, "runTask: id=$id 分片计划不可复用（旧 total=$storedTotal，新 total=$total），清空旧分片重下")
                 DownloadDebugLog.record(id, "断点失效", "分片计划不可复用（旧 total=$storedTotal，新 total=$total），清空旧分片重下")
                 chunkDir.deleteRecursively()
                 chunkDir.mkdirs()
@@ -2126,47 +2199,55 @@ class DownloadManager(
         //   续传：不完整 seg 删除重下；所有完整 seg 都登记到分配器，补洞时不覆盖已完成区间。
         //   块大小随实时速度自适应并尾部收缩，保证全部连接忙到最后一块，消除"末尾只剩少数大块 → 拖尾特别慢"。
         val completedElasticRanges = mutableListOf<LongRange>()
-        if (elasticStart < total) {
-            // 一趟遍历办两件事：
-            // - 不完整 seg 删除（重下）；
-            // - 完整块登记为「已完成区间」，包括空缺后方先完成的块（此前只推进连续前缀，那些块会被重复下载）。
-            //   只登记落在弹性区（>= elasticStart）的块，与下方进度统计口径一致，避免旧计划残留被当成已完成跳过。
-            chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }?.forEach { f ->
-                val range = parseSegRange(f) ?: return@forEach
-                if (f.length() < (range.last - range.first + 1)) {
-                    f.delete()
-                } else if (range.first >= elasticStart) {
-                    completedElasticRanges += range
-                }
+        // ★ 续传前先净化分片目录：弹性块只保留「区间落在当前弹性区内且长度恰等于区间长度」的完整块。
+        //   越界 / 落在主池区（旧计划残留）/ 不完整 / 超长的块一律删除重下 —— finalChunkFiles 会把磁盘上
+        //   的 seg 全部按起点排序合并，残留块夹在里面就会多写重复字节 → 大小校验失败（#165）。
+        chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }?.forEach { f ->
+            val range = parseSegRange(f)
+            val expectedLen = if (range != null) range.last - range.first + 1 else 0L
+            if (range != null && expectedLen > 0L && range.first >= elasticStart && range.last < total &&
+                f.length() == expectedLen
+            ) {
+                completedElasticRanges += range
+            } else {
+                Log.w(
+                    TAG,
+                    "runTask: id=$id 删除不可复用的弹性分片 ${f.name}（长度=${f.length()}，弹性区=[$elasticStart,$total)）"
+                )
+                f.delete()
             }
-            completedElasticRanges.sortBy { it.first }
         }
+        completedElasticRanges.sortBy { it.first }
         val elasticAllocator = ElasticAllocator(total, elasticStart, actualWorkers, chunkSize, completedElasticRanges)
 
         // 统计已有 part/seg 大小（断点续传起点）。
         // ★★ 必须按「当前计划」逐片校验，不能直接按磁盘长度求和：
         //    旧 job 残留的分片可能与当前计划重叠（分片数/片大小改过就必然错位），
         //    求和会得到「比总大小还大」的进度 → 被钳到 100% → 界面永远卡 100% 但任务下不完。
-        //    规则：主池第 i 片只认 part_i 且长度不超过该片区间长度；弹性区只认位于弹性起点
-        //    （= mainPoolCount × chunkSize）之后的 seg，且长度不超过该段自身区间。
+        //    规则：主池第 i 片只认 part_i 且长度不超过该片区间长度；超长的 part 直接删掉重下，
+        //    否则合并时会把多出来的字节也写进去（#165）。
         val downloaded = AtomicLong(0)
         (0 until mainPoolCount).forEach { i ->
             val begin = i.toLong() * chunkSize
             val end = minOf(begin + chunkSize, total)
-            val len = File(chunkDir, "part_$i").length()
-            downloaded.addAndGet(len.coerceIn(0L, (end - begin).coerceAtLeast(0L)))
-        }
-        val segRegionStart = mainPoolCount.toLong() * chunkSize
-        chunkDir.listFiles { f -> f.name.startsWith("seg_") && f.name.endsWith(".part") }
-            ?.forEach { f ->
-                val range = parseSegRange(f) ?: return@forEach
-                // 落在主池区间里的 seg 属于旧计划残留：不计入（否则与主池的 part 重复计数）
-                if (range.first >= segRegionStart) {
-                    downloaded.addAndGet(
-                        f.length().coerceIn(0L, (range.last - range.first + 1).coerceAtLeast(0L))
-                    )
-                }
+            val expectedLen = (end - begin).coerceAtLeast(0L)
+            val partFile = File(chunkDir, "part_$i")
+            if (partFile.length() > expectedLen) {
+                Log.w(TAG, "runTask: id=$id 删除超长的 part_$i（长度=${partFile.length()}，预期=$expectedLen）")
+                partFile.delete()
+                return@forEach
             }
+            downloaded.addAndGet(partFile.length().coerceIn(0L, expectedLen))
+        }
+        // 主池之外的 part_*（旧计划残留）不会被 finalChunkFiles 合并，顺手清掉避免占盘
+        chunkDir.listFiles { f -> f.name.startsWith("part_") }?.forEach { f ->
+            val idx = f.name.removePrefix("part_").toIntOrNull()
+            if (idx == null || idx >= mainPoolCount) f.delete()
+        }
+        // 弹性区已完成块就是上面过滤后的 completedElasticRanges：长度恰为区间长度，直接累加
+        completedElasticRanges.forEach { range ->
+            downloaded.addAndGet(range.last - range.first + 1)
+        }
         // ★ 钳制到 total：防旧 job 残留累加导致显示"已下载 > 总大小"
         val init = minOf(downloaded.get(), total)
         downloaded.set(init)
@@ -2494,9 +2575,12 @@ class DownloadManager(
     /** 最终合并文件列表：主池 part_0..part_{n-1}（连续前半段）+ 弹性区 seg_{start}_{end} 按 start 排序（后半段） */
     private fun finalChunkFiles(chunkDir: File, mainPoolCount: Int): List<File> {
         val mainFiles = (0 until mainPoolCount).map { File(chunkDir, "part_$it") }
+        // 只合并文件名可解析为合法区间的 seg 块（命名异常的残留文件不参与合并，避免多写字节）
         val elasticFiles = chunkDir.listFiles { f ->
             f.name.startsWith("seg_") && f.name.endsWith(".part")
-        }?.sortedBy { parseSegRange(it)?.first ?: Long.MAX_VALUE }
+        }?.mapNotNull { f -> parseSegRange(f)?.let { it to f } }
+            ?.sortedBy { it.first.first }
+            ?.map { it.second }
             ?: emptyList()
         return mainFiles + elasticFiles
     }
@@ -2612,7 +2696,7 @@ class DownloadManager(
         // HLS 合并产物是 TS：有 ffmpeg 时转封装成 MP4（-c copy），没有则保留 TS
         val (outFile, outName) = prepareHlsOutput(id, task, hlsFile)
         val savedPath = withContext(Dispatchers.IO) {
-            DownloadSaver.save(outName, outFile, effectiveSaveDir(task))
+            DownloadSaver.save(outName, outFile, effectiveSaveDir(task), outFile.length())
         }
             ?: throw IllegalStateException("保存到下载目录失败")
         // 回写真实大小：HLS 链路此前从不写 totalSize，DB 里恒为 0 → UI 显示 0B
@@ -2682,7 +2766,7 @@ class DownloadManager(
         val mergeDir = AppContext.mergeDir.apply { mkdirs() }
         val videoFile = File(mergeDir, "dash_video_$id")
         val audioFile = File(mergeDir, "dash_audio_$id")
-        val mergedFile = File(mergeDir, "dash_merged_$id")
+        val mergedFile = File(mergeDir, dashMergedFileName(id))
         // 音轨头：内存表优先（入队/恢复时写入）；进程重启后从加密落库字段解回；都没有就不带头
         val audioHeaders = taskMergeAudioHeaders[id]
             ?: loadPersistedMergeAudioHeaders(task.mergeAudioHeadersJson)
@@ -2791,7 +2875,7 @@ class DownloadManager(
             if (total > 0) dao.updateProgress(id, DownloadTaskEntity.STATUS_DOWNLOADING, total, total)
             if (!storagePermissionProvider()) throw IllegalStateException("未授予存储权限，无法保存到下载目录")
             val savedPath = withContext(Dispatchers.IO) {
-                DownloadSaver.save(task.fileName, mergedFile, effectiveSaveDir(task))
+                DownloadSaver.save(task.fileName, mergedFile, effectiveSaveDir(task), mergedFile.length())
             } ?: throw IllegalStateException("保存到下载目录失败")
             val size = mergedFile.length().takeIf { it > 0 } ?: total
             completeWithAvg(id, savedPath, size)
@@ -3102,7 +3186,7 @@ class DownloadManager(
                 DownloadDebugLog.record(id, "动图降级", "合成失败，改为保存静图：$degradedReason")
             }
             val savedPath = withContext(Dispatchers.IO) {
-                DownloadSaver.save(task.fileName, source, effectiveSaveDir(task))
+                DownloadSaver.save(task.fileName, source, effectiveSaveDir(task), source.length())
             } ?: throw IllegalStateException("保存到下载目录失败")
             val size = source.length()
             completeWithAvg(id, savedPath, size)
@@ -3268,7 +3352,7 @@ class DownloadManager(
         total: Long
     ) {
         val savedPath = withContext(Dispatchers.IO) {
-            DownloadSaver.commitDirectPart(part, destDir, finalName)
+            DownloadSaver.commitDirectPart(part, destDir, finalName, total)
         } ?: throw IllegalStateException("直写：无法创建最终文件（目标目录不可用或文件名冲突）")
         dao.updateDirect(id, "", 0)
         completeWithAvg(id, savedPath, total)
@@ -3310,9 +3394,9 @@ class DownloadManager(
             val (outFile, outName) = prepareHlsOutput(id, task, loc.partFile)
             val savedPath = withContext(Dispatchers.IO) {
                 if (outFile === loc.partFile) {
-                    DownloadSaver.commitDirectPart(outFile, loc.destDir, outName)
+                    DownloadSaver.commitDirectPart(outFile, loc.destDir, outName, outFile.length())
                 } else {
-                    DownloadSaver.save(outName, outFile, effectiveSaveDir(task))
+                    DownloadSaver.save(outName, outFile, effectiveSaveDir(task), outFile.length())
                 }
             } ?: throw IllegalStateException("直写：无法创建最终文件（目标目录不可用或文件名冲突）")
             val realSize = File(savedPath).length().takeIf { it > 0 } ?: loc.partFile.length()
@@ -3524,7 +3608,7 @@ class DownloadManager(
                 }
             }
             val savedPath = withContext(Dispatchers.IO) {
-                DownloadSaver.commitDirectPart(part, destDir, loc.finalName)
+                DownloadSaver.commitDirectPart(part, destDir, loc.finalName, total)
             } ?: throw IllegalStateException("直写：无法创建最终文件（目标目录不可用或文件名冲突）")
             dao.updateDirect(id, "", 0)
             completeWithAvg(id, savedPath, total)
@@ -3643,7 +3727,7 @@ class DownloadManager(
             runCatching { com.yunx.app.data.prefs.SettingsRepository().fullFileSha256 }.getOrDefault(false)
         val savedPath = try {
             withContext(Dispatchers.IO) {
-            val dest = DownloadSaver.openDestination(fileName, saveDir)
+            val dest = DownloadSaver.openDestination(fileName, saveDir, total)
                 ?: throw IllegalStateException("无法创建下载目标（下载目录不可用）")
             try {
                 val out = dest.open() ?: throw IllegalStateException("无法打开下载目标输出流")
@@ -3659,7 +3743,7 @@ class DownloadManager(
                                 id, "分片校验失败",
                                 "${part.name} 内容与下载时不一致（期望 $expected 实际 $hex）"
                             )
-                            throw IllegalStateException(
+                            throw ChunkVerificationException(
                                 "分片 ${part.name} 校验失败：内容与下载时不一致（已拒绝保存损坏文件）"
                             )
                         }
@@ -3676,7 +3760,7 @@ class DownloadManager(
                         id, "校验失败",
                         "期望 $total 字节，实际 $written 字节（拒绝保存损坏文件）"
                     )
-                    throw IllegalStateException("文件大小校验失败：期望 $total 字节，实际 $written 字节（已拒绝保存损坏文件）")
+                    throw ChunkVerificationException("文件大小校验失败：期望 $total 字节，实际 $written 字节（已拒绝保存损坏文件）")
                 }
                 dest.commit()
                 dest.path
@@ -3697,21 +3781,25 @@ class DownloadManager(
             // 合并写入结束（成功或失败）：释放目标盘的预留名额
             synchronized(spaceGuardLock) { mergingDestBytes.remove(id) }
         }
-        completeWithAvg(id, savedPath, total)
-        DiagnosticLog.log(
-            DiagnosticLog.DOWNLOAD, "task_complete", taskId = id, status = "completed", size = total,
-            summary = "合并完成 path=$savedPath 分片数=${chunkFiles.size}"
-        )
-        Log.d(TAG, "finishDownload: id=$id 下载完成 savedPath=$savedPath size=$total")
-        taskCallbacks.remove(id)?.let { cb ->
-            runCatching { cb() }
+        // ★ 文件已 commit 落盘：后续记账/清理必须不可取消，否则此刻点「暂停」会让协程在
+        //   completeWithAvg 前被取消，任务停在 PAUSED 且库里没有本地文件路径（上游 #320）
+        withContext(NonCancellable) {
+            completeWithAvg(id, savedPath, total)
+            DiagnosticLog.log(
+                DiagnosticLog.DOWNLOAD, "task_complete", taskId = id, status = "completed", size = total,
+                summary = "合并完成 path=$savedPath 分片数=${chunkFiles.size}"
+            )
+            Log.d(TAG, "finishDownload: id=$id 下载完成 savedPath=$savedPath size=$total")
+            taskCallbacks.remove(id)?.let { cb ->
+                runCatching { cb() }
+            }
+            _stats.update { it - id }
+            chunkDir.deleteRecursively()
+            DownloadDebugLog.record(
+                id, "清理临时文件",
+                "删除分片目录 ${chunkDir.name}（${chunkFiles.size} 片）"
+            )
         }
-        _stats.update { it - id }
-        chunkDir.deleteRecursively()
-        DownloadDebugLog.record(
-            id, "清理临时文件",
-            "删除分片目录 ${chunkDir.name}（${chunkFiles.size} 片）"
-        )
     }
 
     /**

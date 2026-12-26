@@ -199,7 +199,7 @@ if (Test-Path $runtimeTmp) { Remove-Item $runtimeTmp -Recurse -Force }
 $jlinkExe = Join-Path $JDK "bin\jlink.exe"
 # --compress=2：对 runtime/lib/modules 做 zip 级别压缩（JDK 17 支持；JDK 21+ 才有的 zip-6 不可用）
 & $jlinkExe --module-path (Join-Path $JDK "jmods") `
-  --add-modules java.base,java.datatransfer,java.xml,java.prefs,java.desktop,java.logging,jdk.crypto.ec,java.sql,java.naming,jdk.httpserver,jdk.unsupported.desktop `
+  --add-modules java.base,java.datatransfer,java.xml,java.prefs,java.desktop,java.logging,jdk.crypto.ec,java.sql,java.naming,jdk.httpserver,jdk.unsupported.desktop,jdk.accessibility `
   --strip-debug --no-header-files --no-man-pages --compress=2 --output $runtimeTmp
 if ($LASTEXITCODE -ne 0) { throw "jlink failed with exit $LASTEXITCODE" }
 # jlink 会带两样运行时用不到的东西：
@@ -346,5 +346,9 @@ $totalSize = [math]::Round(((Get-ChildItem $outDir -Recurse -File | Measure-Obje
 Write-Host "  app\: $appSize MB   runtime\: $runtimeSize MB   total: $totalSize MB" -ForegroundColor Green
 
 Write-Host ""
+# 便携版标记：启动器/应用据此把偏好与默认数据放到程序目录（换电脑/换 U 盘设置与 Gopeed 内核都跟着走，issue #78）；
+# 安装包构建（installer\YunX-Desktop.iss）会排除该文件，安装版仍按原行为使用注册表与用户目录。
+Set-Content -Path (Join-Path $outDir "portable.marker") -Value "portable" -Encoding ASCII
+Write-Host "Portable marker written: $(Join-Path $outDir 'portable.marker')" -ForegroundColor Green
 Write-Host "Portable package ready: $outDir" -ForegroundColor Green
 Write-Host "Copy the whole folder anywhere and run YunX-Desktop.exe (no install needed)."
