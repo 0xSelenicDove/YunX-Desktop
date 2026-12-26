@@ -102,7 +102,7 @@ class GitHubDeviceAuth(
         const val CLIENT_ID = "Iv23lionn3rHqrghzMgm"
 
         /** GitHub App 的 URL 名称（github.com/apps/ 之后的部分） */
-        const val APP_SLUG = "yunx-read-only-selenicdove"
+        const val APP_SLUG = "yunx-for-mac"
 
         const val INSTALL_URL = "https://github.com/apps/$APP_SLUG/installations/new"
         const val VERIFICATION_URL = "https://github.com/login/device"
