@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -16,7 +17,10 @@ import com.yunx.app.ui.components.FadeAlertDialog
 import com.yunx.app.util.DesktopActions
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+
+private const val COPIED_LABEL_MILLIS = 2_000L
 
 @Composable
 fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
@@ -24,6 +28,7 @@ fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
     val scope = rememberCoroutineScope()
     var busy by remember { mutableStateOf(false) }
     var code by remember { mutableStateOf<GitHubDeviceAuth.DeviceCode?>(null) }
+    var autoCopied by remember { mutableStateOf(false) }
     var error by remember { mutableStateOf<String?>(null) }
     var manual by remember { mutableStateOf(!GitHubDeviceAuth.isConfigured) }
     var tokenInput by remember { mutableStateOf("") }
@@ -49,11 +54,8 @@ fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
                         style = MaterialTheme.typography.bodySmall)
                 }
                 code?.let { device ->
-                    Text("请在 GitHub 输入以下验证码：")
-                    SelectionContainer {
-                        Text(device.userCode, style = MaterialTheme.typography.headlineMedium,
-                            fontFamily = FontFamily.Monospace)
-                    }
+                    Text(if (autoCopied) "验证码已自动复制，请在 GitHub 粘贴：" else "请在 GitHub 输入以下验证码：")
+                    UserCodeRow(device.userCode)
                     Text("等待你在 GitHub 完成授权；验证码约 ${device.expiresInSeconds / 60} 分钟内有效。",
                         style = MaterialTheme.typography.bodySmall)
                     TextButton(onClick = { DesktopActions.openUrl(GitHubDeviceAuth.VERIFICATION_URL) }) {
@@ -92,6 +94,8 @@ fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
                         } else {
                             val device = auth.requestCode()
                             code = device
+                            // 先复制再打开浏览器，用户到达 GitHub 页面即可直接粘贴
+                            autoCopied = DesktopActions.copyToClipboard(device.userCode)
                             DesktopActions.openUrl(GitHubDeviceAuth.VERIFICATION_URL)
                             save(auth.awaitToken(device))
                         }
@@ -110,4 +114,33 @@ fun GitHubSignInDialog(onDismiss: () -> Unit, onSignedIn: () -> Unit) {
         },
         dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
     )
+}
+
+/** 验证码与复制按钮；点击后按钮短暂显示复制结果 */
+@Composable
+private fun UserCodeRow(userCode: String) {
+    var copyResult by remember(userCode) { mutableStateOf<Boolean?>(null) }
+    var copyClicks by remember(userCode) { mutableIntStateOf(0) }
+
+    LaunchedEffect(userCode, copyClicks) {
+        if (copyClicks == 0) return@LaunchedEffect
+        delay(COPIED_LABEL_MILLIS)
+        copyResult = null
+    }
+
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        SelectionContainer {
+            Text(userCode, style = MaterialTheme.typography.headlineMedium, fontFamily = FontFamily.Monospace)
+        }
+        OutlinedButton(onClick = {
+            copyResult = DesktopActions.copyToClipboard(userCode)
+            copyClicks++
+        }) {
+            Text(when (copyResult) {
+                true -> "已复制"
+                false -> "复制失败"
+                null -> "复制验证码"
+            })
+        }
+    }
 }

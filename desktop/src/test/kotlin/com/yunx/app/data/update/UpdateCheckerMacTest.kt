@@ -56,6 +56,15 @@ class UpdateCheckerMacTest {
     }
 
     @Test
+    fun `reads the digest and app version of a release`() {
+        assertEquals("ab".repeat(32), UpdateChecker.parseSha256("sha256:" + "AB".repeat(32)))
+        assertNull(UpdateChecker.parseSha256(""))
+        assertNull(UpdateChecker.parseSha256("sha512:" + "ab".repeat(32)))
+        assertEquals("1.3.5", UpdateChecker.baseVersion("v1.3.5-macos"))
+        assertEquals("1.3.5", UpdateChecker.baseVersion("v1.3.5-macos.2"))
+    }
+
+    @Test
     fun `picks the disk image for this Mac's processor`() {
         val arm = asset("YunX-Desktop-1.3.4-macos-arm64.dmg")
         val intel = asset("YunX-Desktop-1.3.4-macos-x86_64.dmg")

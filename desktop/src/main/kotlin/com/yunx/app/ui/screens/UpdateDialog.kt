@@ -40,7 +40,7 @@ import com.yunx.app.util.DesktopActions
 /**
  * 发现新版本弹窗：标题 + 当前/最新版本 + 更新说明（Markdown 渲染、可滚动限高）+ 下载更新 / 稍后 / 不再提示该版本。
  *
- * Windows 版同时提供「安装版(.exe)」和「便携版(.zip)」两个下载入口，macOS 版提供磁盘映像(.dmg)，
+ * Windows 版同时提供「安装版(.exe)」和「便携版(.zip)」两个下载入口，macOS 版可自动更新或下载磁盘映像(.dmg)，
  * 由用户按需选择；若某个类型在 Release 中不存在，则不显示对应按钮。
  *
  * 弹窗走窗口内覆盖层（[FadeAlertDialog]），不创建原生窗口。
@@ -181,18 +181,32 @@ fun UpdateDialog(
                     AssetDownloadButtons(zipAsset, "下载便携版 (.zip)", "镜像站下载便携版", downloading, onDownloadAsset, onDownloadMirrorAsset)
                 }
                 if (dmgAsset != null) {
-                    AssetDownloadButtons(dmgAsset, "下载新版本 (.dmg)", "镜像站下载新版本", downloading, onDownloadAsset, onDownloadMirrorAsset)
-                }
-                if (MacKeychain.isMac) {
+                    MacUpdateSection(dmgAsset, release.tagName)
+                    Spacer(modifier = Modifier.height(8.dp))
                     Text(
-                        text = if (dmgAsset != null) {
-                            "下载完成后打开磁盘映像，退出云析，再把 YunX-Desktop 拖进「应用程序」替换旧版本。"
-                        } else {
-                            "该版本没有适合这台 Mac 的安装包"
-                        },
+                        text = "也可以手动更新：下载后打开磁盘映像，退出云析，再把 YunX-Desktop 拖进「应用程序」替换旧版本。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                    Row {
+                        TextButton(onClick = { onDownloadAsset(dmgAsset.downloadUrl, dmgAsset.name) }) {
+                            Text("下载 .dmg")
+                        }
+                        if (onDownloadMirrorAsset != null) {
+                            TextButton(onClick = { onDownloadMirrorAsset(dmgAsset.downloadUrl, dmgAsset.name) }) {
+                                Text("镜像站下载")
+                            }
+                        }
+                    }
+                }
+                if (MacKeychain.isMac) {
+                    if (dmgAsset == null) {
+                        Text(
+                            text = "该版本没有适合这台 Mac 的安装包",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
                     TextButton(onClick = { DesktopActions.openUrl(UpdateChecker.releasePageUrl(release.tagName)) }) {
                         Text("打开发布页")
                     }

@@ -23,6 +23,11 @@ import javax.swing.filechooser.FileSystemView
  */
 object DesktopActions {
 
+    /** 主窗口是否显示在屏幕上（没有隐藏到托盘，也没有最小化） */
+    fun isMainWindowShowing(): Boolean = java.awt.Frame.getFrames().any {
+        it.isShowing && it.extendedState and java.awt.Frame.ICONIFIED == 0
+    }
+
     private const val TAG = "YunX-DesktopActions"
 
     /** macOS 自带的打开命令：`-R` 在访达中选中文件，直接给目录则打开该目录 */
@@ -31,13 +36,11 @@ object DesktopActions {
     /** FOLDERID_Downloads 的 GUID（注册表兜底读取时使用） */
     private const val DOWNLOADS_FOLDER_GUID = "{374DE290-123F-4565-9164-39C4925E467B}"
 
-    /** 复制文本到系统剪贴板 */
-    fun copyToClipboard(text: String) {
-        runCatching {
-            Toolkit.getDefaultToolkit().systemClipboard
-                .setContents(StringSelection(text), null)
-        }
-    }
+    /** 复制文本到系统剪贴板，返回是否成功 */
+    fun copyToClipboard(text: String): Boolean = runCatching {
+        Toolkit.getDefaultToolkit().systemClipboard
+            .setContents(StringSelection(text), null)
+    }.isSuccess
 
     /** 读取系统剪贴板文本（无文本内容时返回 null） */
     fun readClipboard(): String? = runCatching {

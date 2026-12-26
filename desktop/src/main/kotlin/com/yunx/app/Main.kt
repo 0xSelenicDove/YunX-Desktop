@@ -17,6 +17,7 @@ import com.yunx.app.data.network.XunleiDeviceFingerprint
 import com.yunx.app.data.network.video.HeadlessWebView
 import com.yunx.app.data.network.video.HiddenPage
 import com.yunx.app.data.security.MacKeychain
+import com.yunx.app.data.update.MacUpdater
 import com.yunx.app.ui.MainScreen
 import com.yunx.app.ui.QuitRequest
 import com.yunx.app.ui.browser.BrowserEngine
@@ -150,6 +151,11 @@ fun main(args: Array<String>) {
             runCatching { com.yunx.app.util.DiagnosticLog.sessionEnd() }
             com.yunx.app.data.bridge.BrowserBridgeServer.stop()
             com.yunx.app.data.db.AppDatabase.checkpointOnExit()
+            // 已准备好的更新：脚本等本进程结束后再替换应用
+            if (MacKeychain.isMac) {
+                runCatching { MacUpdater.current()?.installAfterExit() }
+                    .onFailure { com.yunx.app.util.Log.e("YunX-MacUpdate", "启动更新脚本失败", it) }
+            }
             // ★ CEF 的约定：所有 browser 关闭之后才能 CefShutdown。过去直接 dispose CefApp，
             //   等于在隐藏浏览器还活着时强关，GPU / renderer 子进程会被硬杀 ——
             //   Windows 上就表现为「退出瞬间闪两个崩溃报告框」
