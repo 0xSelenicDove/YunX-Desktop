@@ -38,6 +38,7 @@ cd YunX-Desktop
 ```
 1.3.1            ← 第一行：版本号（必填）
 Beta=0           ← 第二行：Beta=1 预览版 / Beta=0 正式版（缺省 = 正式版）
+Mac=2            ← macOS 版构建序号；发布标签须为 v<版本号>-macos.<序号>，每次发布 macOS 版都要加 1
 ```
 
 第二行写 `Beta=1` 时，构建出的 `APP_IS_PREVIEW = true`，关于页版本号旁会显示**黄色 Beta 标记**。

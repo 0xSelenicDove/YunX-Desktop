@@ -40,7 +40,7 @@ import com.yunx.app.util.DesktopActions
 /**
  * 发现新版本弹窗：标题 + 当前/最新版本 + 更新说明（Markdown 渲染、可滚动限高）+ 下载更新 / 稍后 / 不再提示该版本。
  *
- * 桌面版同时提供「安装版(.exe)」和「便携版(.zip)」两个下载入口，
+ * Windows 版同时提供「安装版(.exe)」和「便携版(.zip)」两个下载入口，macOS 版提供磁盘映像(.dmg)，
  * 由用户按需选择；若某个类型在 Release 中不存在，则不显示对应按钮。
  *
  * 弹窗走窗口内覆盖层（[FadeAlertDialog]），不创建原生窗口。
@@ -61,10 +61,10 @@ fun UpdateDialog(
      */
     mandatory: Boolean = false
 ) {
-    // 官方 Release 只有 Windows 安装包，macOS 上不提供下载，改为引导到发布页
     val windowsAssets = if (MacKeychain.isMac) emptyList() else release.assets
     val exeAsset = windowsAssets.firstOrNull { it.name.endsWith(".exe", true) }
     val zipAsset = windowsAssets.firstOrNull { it.name.endsWith(".zip", true) }
+    val dmgAsset = if (MacKeychain.isMac) UpdateChecker.macInstaller(release.assets) else null
     // 说明里的图片复用 README 的自研加载器（无 Coil，走 GitHubMirror 统一镜像加速）
     GitHubMarkdownImageTransformer.mirrorPrefix = GitHubMirror.activePrefix()
     // 紧凑字号：与 README 共用同一份排版（见 ui/theme/Type.kt）
@@ -172,67 +172,24 @@ fun UpdateDialog(
                     )
                 }
                 Spacer(modifier = Modifier.height(16.dp))
-                // 下载入口（安装版 / 便携版，各自可选镜像站）
+                // 下载入口（安装版 / 便携版 / macOS 磁盘映像，各自可选镜像站）
                 if (exeAsset != null) {
-                    Button(
-                        onClick = { onDownloadAsset(exeAsset.downloadUrl, exeAsset.name) },
-                        enabled = !downloading
-                    ) {
-                        if (downloading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("下载中…")
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("下载安装版 (.exe)")
-                        }
-                    }
-                    if (onDownloadMirrorAsset != null) {
-                        TextButton(onClick = { onDownloadMirrorAsset(exeAsset.downloadUrl, exeAsset.name) }) {
-                            Text("镜像站下载安装版", color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
+                    AssetDownloadButtons(exeAsset, "下载安装版 (.exe)", "镜像站下载安装版", downloading, onDownloadAsset, onDownloadMirrorAsset)
                 }
                 if (zipAsset != null) {
                     Spacer(modifier = Modifier.height(4.dp))
-                    Button(
-                        onClick = { onDownloadAsset(zipAsset.downloadUrl, zipAsset.name) },
-                        enabled = !downloading
-                    ) {
-                        if (downloading) {
-                            CircularProgressIndicator(
-                                modifier = Modifier.size(16.dp),
-                                strokeWidth = 2.dp
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("下载中…")
-                        } else {
-                            Icon(
-                                imageVector = Icons.Outlined.Download,
-                                contentDescription = null,
-                                modifier = Modifier.size(16.dp)
-                            )
-                            Spacer(modifier = Modifier.width(6.dp))
-                            Text("下载便携版 (.zip)")
-                        }
-                    }
-                    if (onDownloadMirrorAsset != null) {
-                        TextButton(onClick = { onDownloadMirrorAsset(zipAsset.downloadUrl, zipAsset.name) }) {
-                            Text("镜像站下载便携版", color = MaterialTheme.colorScheme.primary)
-                        }
-                    }
+                    AssetDownloadButtons(zipAsset, "下载便携版 (.zip)", "镜像站下载便携版", downloading, onDownloadAsset, onDownloadMirrorAsset)
+                }
+                if (dmgAsset != null) {
+                    AssetDownloadButtons(dmgAsset, "下载新版本 (.dmg)", "镜像站下载新版本", downloading, onDownloadAsset, onDownloadMirrorAsset)
                 }
                 if (MacKeychain.isMac) {
                     Text(
-                        text = "官方未提供 macOS 安装包，需要用新版源码重新构建。",
+                        text = if (dmgAsset != null) {
+                            "下载完成后打开磁盘映像，退出云析，再把 YunX-Desktop 拖进「应用程序」替换旧版本。"
+                        } else {
+                            "该版本没有适合这台 Mac 的安装包"
+                        },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -274,4 +231,42 @@ fun UpdateDialog(
             }
         }
     )
+}
+
+/** 一个安装包的下载按钮，附带可选的镜像站入口 */
+@Composable
+private fun AssetDownloadButtons(
+    asset: UpdateChecker.Asset,
+    label: String,
+    mirrorLabel: String,
+    downloading: Boolean,
+    onDownload: (url: String, name: String) -> Unit,
+    onDownloadMirror: ((url: String, name: String) -> Unit)?
+) {
+    Button(
+        onClick = { onDownload(asset.downloadUrl, asset.name) },
+        enabled = !downloading
+    ) {
+        if (downloading) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(16.dp),
+                strokeWidth = 2.dp
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text("下载中…")
+        } else {
+            Icon(
+                imageVector = Icons.Outlined.Download,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(label)
+        }
+    }
+    if (onDownloadMirror != null) {
+        TextButton(onClick = { onDownloadMirror(asset.downloadUrl, asset.name) }) {
+            Text(mirrorLabel, color = MaterialTheme.colorScheme.primary)
+        }
+    }
 }

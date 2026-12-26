@@ -135,7 +135,7 @@ brew install ffmpeg
 
 ## 与 Windows 版的差异
 
-- 没有应用内自动更新：新版本请到 [Releases](https://github.com/0xSelenicDove/YunX-Desktop/releases) 下载
+- 「检查更新」查询本仓库的 [Releases](https://github.com/0xSelenicDove/YunX-Desktop/releases)，下载 `.dmg` 后手动替换旧版本
 - FFmpeg 不在应用内下载，改用 Homebrew / MacPorts 安装的版本；ffplay 在独立窗口播放
 - 没有「下载完成后关机」、「应用目录」储存位置和自定义窗口位置
 - 下载不会覆盖同名的已有文件，会另存为带时间戳的名字

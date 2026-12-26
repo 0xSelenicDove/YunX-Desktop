@@ -142,7 +142,8 @@ kotlin {
 }
 
 // ---- 版本号单一来源：仓库根目录 version.txt（jpackage / 便携包 / 安装包 / 应用内版本全部由它派生）----
-// 格式：第一行版本号（如 1.3.1）；第二行 Beta=1 / Beta=0（1=预览版，0 或缺省=正式版）
+// 格式：第一行版本号（如 1.3.1）；第二行 Beta=1 / Beta=0（1=预览版，0 或缺省=正式版）；
+// Mac=N 为 macOS 版的构建序号，对应发布标签 v<版本号>-macos.N
 val versionLines = rootProject.file("version.txt").readLines().map { it.trim() }.filter { it.isNotEmpty() }
 val appVersion = versionLines.firstOrNull().orEmpty()
 require(appVersion.matches(Regex("""\d+(\.\d+)*"""))) { "version.txt 内容非法: '$appVersion'" }
@@ -154,15 +155,21 @@ val appIsPreview = versionLines.drop(1).firstOrNull()?.let { line ->
         else -> line.lowercase() in setOf("preview", "beta")
     }
 } ?: false
+val macBuildLine = versionLines.firstOrNull { it.startsWith("Mac=") }
+val appMacBuild = requireNotNull(macBuildLine?.substringAfter('=')?.trim()?.toIntOrNull()?.takeIf { it > 0 }) {
+    "version.txt 缺少有效的 Mac=N（N 为正整数）: '$macBuildLine'"
+}
 
 // 生成 Kotlin 常量供 UpdateChecker 使用，避免应用内再维护一份硬编码
 val generateAppVersion by tasks.registering {
     val outDir = layout.buildDirectory.dir("generated/appVersion/kotlin")
     val version = appVersion
     val isPreview = appIsPreview.toString()
+    val macBuild = appMacBuild
     outputs.dir(outDir)
     inputs.property("version", version)
     inputs.property("isPreview", isPreview)
+    inputs.property("macBuild", macBuild)
     doLast {
         val pkgDir = outDir.get().asFile.resolve("com/yunx/app")
         pkgDir.mkdirs()
@@ -175,6 +182,9 @@ val generateAppVersion by tasks.registering {
             |
             |/** 是否为预览版（version.txt 第二行 Beta=1）；预览版在关于页显示 Beta 标记 */
             |internal const val APP_IS_PREVIEW = $isPreview
+            |
+            |/** macOS 版的构建序号（version.txt 的 Mac=N），对应发布标签 v<版本号>-macos.N */
+            |internal const val APP_MAC_BUILD = $macBuild
             |""".trimMargin() + "\n"
         )
     }

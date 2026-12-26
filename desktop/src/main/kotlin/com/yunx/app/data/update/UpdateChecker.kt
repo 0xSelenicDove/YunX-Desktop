@@ -1,7 +1,9 @@
 package com.yunx.app.data.update
 
+import com.yunx.app.APP_MAC_BUILD
 import com.yunx.app.APP_VERSION
 import com.yunx.app.data.network.HttpClients
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.util.Log
 import com.yunx.app.util.WindowsTitleBar
 import kotlinx.coroutines.Dispatchers
@@ -12,21 +14,26 @@ import org.json.JSONObject
 
 /**
  * GitHub Release 更新检测。
- * 正式版通道（默认）：GET https://api.github.com/repos/tidain/YunX-Desktop/releases/latest
+ * macOS 版查询 macOS 移植仓库的 Release，其它系统查询上游（见 [releaseRepo]）。
+ * 正式版通道（默认）：GET https://api.github.com/repos/<仓库>/releases/latest
  * 预发布通道（设置页开启「接受预发布版更新」后）：GET .../releases
  */
 object UpdateChecker {
 
-    private const val RELEASES_LATEST_URL =
-        "https://api.github.com/repos/tidain/YunX-Desktop/releases/latest"
+    private const val UPSTREAM_REPO = "tidain/YunX-Desktop"
+    private const val MAC_REPO = "0xSelenicDove/YunX-Desktop"
+
+    /** 当前系统的安装包发布在哪个仓库 */
+    internal fun releaseRepo(isMac: Boolean = MacKeychain.isMac): String = if (isMac) MAC_REPO else UPSTREAM_REPO
+
+    private val RELEASES_LATEST_URL = "https://api.github.com/repos/${releaseRepo()}/releases/latest"
 
     /** Release 列表（按发布时间倒序，含 Pre-release）：开启「接受预发布版更新」时用它取最新一条 */
-    private const val RELEASES_LIST_URL =
-        "https://api.github.com/repos/tidain/YunX-Desktop/releases"
+    private val RELEASES_LIST_URL = "https://api.github.com/repos/${releaseRepo()}/releases"
 
     private const val TAG = "YunX-Update"
 
-    fun releasePageUrl(tag: String): String = "https://github.com/tidain/YunX-Desktop/releases/tag/$tag"
+    fun releasePageUrl(tag: String): String = "https://github.com/${releaseRepo()}/releases/tag/$tag"
 
     /** GitHub 下载加速镜像站前缀（国内直连 GitHub 慢/失败时的兜底下载通道） */
     const val MIRROR_PREFIX = "https://cdn.gh-proxy.org/"
@@ -38,6 +45,17 @@ object UpdateChecker {
         val name: String,
         val downloadUrl: String
     )
+
+    /** 从 Release 附件里选出适合本机处理器的 macOS 磁盘映像；没有则返回 null */
+    internal fun macInstaller(
+        assets: List<Asset>,
+        arch: String = System.getProperty("os.arch").orEmpty()
+    ): Asset? {
+        val suffix = if (arch in ARM_ARCH_NAMES) "arm64.dmg" else "x86_64.dmg"
+        return assets.firstOrNull { it.name.endsWith(suffix, ignoreCase = true) }
+    }
+
+    private val ARM_ARCH_NAMES = setOf("aarch64", "arm64")
 
     data class Release(
         val tagName: String,
@@ -59,7 +77,7 @@ object UpdateChecker {
          * 且 **当前版本 < 新版本**。两个字段缺任意一个 / 为空 → 一律不强制
          * （老用户、过旧版本都不拦，避免把人锁死在没法升级的版本上）。
          *
-         * Release 只提供 Windows 安装包：其它系统（[hasPlatformBuild] = false）装不了，
+         * 只对 Windows 生效：其它系统（[hasPlatformBuild] = false）不保证有可用的安装包，
          * 弹出不可关闭的弹窗会让应用彻底无法使用，因此一律不强制，仍按普通更新提示。
          */
         fun isMandatoryFor(
@@ -190,7 +208,14 @@ object UpdateChecker {
     /** 当前应用版本号，来源：仓库根 version.txt（构建时生成 APP_VERSION，勿在此硬编码） */
     const val PC_VERSION = APP_VERSION
 
-    fun currentVersion(): String = PC_VERSION
+    fun currentVersion(): String = versionName()
+
+    /** macOS 版带构建序号（如 1.3.4-macos.2），与发布标签一致，同一版本号的新构建才能被检测到 */
+    internal fun versionName(
+        version: String = PC_VERSION,
+        macBuild: Int = APP_MAC_BUILD,
+        isMac: Boolean = MacKeychain.isMac
+    ): String = if (isMac) "$version-macos.$macBuild" else version
 
     /**
      * 请求 GitHub 最新 Release。
