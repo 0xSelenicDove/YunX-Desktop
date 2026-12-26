@@ -332,7 +332,10 @@ compose.desktop {
             windows {
                 perUserInstall = true
             }
-            macOS { bundleID = "com.yunx.desktop" }
+            macOS {
+                bundleID = "com.yunx.desktop"
+                iconFile.set(project.file("icons/YunX-Desktop.icns"))
+            }
             packageName = "YunX-Desktop"
             packageVersion = appVersion
             // 注意：jpackage 参数文件解析不支持非 ASCII 描述（本机报 "Input length = 1"），描述保持纯英文

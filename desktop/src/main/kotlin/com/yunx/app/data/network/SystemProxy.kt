@@ -2,19 +2,21 @@ package com.yunx.app.data.network
 
 import com.sun.jna.platform.win32.Advapi32Util
 import com.sun.jna.platform.win32.WinReg
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.util.Log
+import java.util.concurrent.TimeUnit
 
 /**
- * Windows 系统代理解析：读取系统「Internet 选项」里配置的代理。
+ * 系统代理解析：Windows 读取「Internet 选项」，macOS 读取「系统设置 → 网络 → 代理」（`scutil --proxy`）。
  *
- * 注册表位置：HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
+ * Windows 注册表位置：HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Internet Settings
  * - ProxyEnable(DWORD)：1=启用，0=未启用（缺失视为未启用）
  * - ProxyServer(字符串)：`host:port` 或分协议形式 `http=1.2.3.4:8080;https=1.2.3.4:8080;socks=...`
  * - ProxyOverride(字符串)：绕过代理的地址列表（本实现只读取、不应用）
  * - AutoConfigURL(字符串)：PAC 自动配置脚本地址，本实现不支持
  *
  * 说明：
- * - 非 Windows 平台一律视为不可用，调用方按直连处理。
+ * - 其他平台一律视为不可用，调用方按直连处理。
  * - 绕过列表（ProxyOverride）与 PAC 均不生效；PAC 会明确写日志，不静默降级。
  * - 本解析只在应用启动 / 用户修改代理设置时执行一次；运行中系统代理发生变化不会自动跟随。
  */
@@ -23,6 +25,7 @@ object SystemProxy {
     private const val TAG = "YunX-Proxy"
     private const val REG_KEY = "Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings"
 
+    private const val SCUTIL_TIMEOUT_SECONDS = 3L
     private const val DEFAULT_HTTP_PORT = 80
     private const val DEFAULT_HTTPS_PORT = 443
     private const val DEFAULT_SOCKS_PORT = 1080
@@ -38,7 +41,7 @@ object SystemProxy {
         /** 检测到 PAC 自动配置脚本，本实现不支持 → 直连 */
         data object PacUnsupported : Inspect
 
-        /** 非 Windows 平台或读取注册表失败 → 直连 */
+        /** 平台不支持或读取系统设置失败 → 直连 */
         data object Unavailable : Inspect
     }
 
@@ -47,11 +50,12 @@ object SystemProxy {
 
     /**
      * 读取本机系统代理并解析。返回 [Inspect.Proxy] 表示可用，其余一律按直连处理。
-     * 调用方据此装配全局代理；本函数只读一次注册表。
+     * 调用方据此装配全局代理；本函数只读一次系统设置。
      */
     fun inspect(): Inspect {
+        if (MacKeychain.isMac) return readMacProxy()?.let(::parseMac) ?: Inspect.Unavailable
         if (!isWindows) {
-            Log.i(TAG, "非 Windows 平台，不支持系统代理，按直连处理")
+            Log.i(TAG, "当前平台不支持系统代理，按直连处理")
             return Inspect.Unavailable
         }
         val enable = readInt("ProxyEnable") ?: 0
@@ -59,6 +63,37 @@ object SystemProxy {
         val pac = readString("AutoConfigURL")
         val override = readString("ProxyOverride")
         return parse(enable, server, pac, override)
+    }
+
+    private fun readMacProxy(): String? = runCatching {
+        val process = ProcessBuilder("/usr/sbin/scutil", "--proxy").redirectErrorStream(true).start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }
+        check(process.waitFor(SCUTIL_TIMEOUT_SECONDS, TimeUnit.SECONDS) && process.exitValue() == 0) { "scutil 执行失败" }
+        output
+    }.onFailure { Log.w(TAG, "读取 macOS 系统代理失败：${it.message}") }.getOrNull()
+
+    /**
+     * 解析 `scutil --proxy` 的输出，转成与 Windows 相同的字段后复用 [parse]。
+     * 只取 HTTP / HTTPS 代理：调用方按 HTTP 代理装配，SOCKS 地址不能直接套用。
+     */
+    internal fun parseMac(output: String): Inspect {
+        val values = output.lines().mapNotNull { line ->
+            val parts = line.split(" : ", limit = 2)
+            if (parts.size == 2) parts[0].trim() to parts[1].trim() else null
+        }.toMap()
+        val servers = listOf("HTTP", "HTTPS").mapNotNull { proto ->
+            val host = values["${proto}Proxy"].orEmpty()
+            if (values["${proto}Enable"] != "1" || host.isEmpty()) return@mapNotNull null
+            // IPv6 主机要加方括号，否则与端口的冒号混淆
+            val address = if (':' in host) "[$host]" else host
+            "${proto.lowercase()}=$address" + values["${proto}Port"]?.let { ":$it" }.orEmpty()
+        }
+        if (servers.isEmpty() && values["SOCKSEnable"] == "1") Log.w(TAG, "系统只启用了 SOCKS 代理，暂不支持，按直连处理")
+        return parse(
+            proxyEnable = if (servers.isEmpty()) 0 else 1,
+            proxyServer = servers.joinToString(";"),
+            autoConfigUrl = values["ProxyAutoConfigURLString"].takeIf { values["ProxyAutoConfigEnable"] == "1" }
+        )
     }
 
     /**

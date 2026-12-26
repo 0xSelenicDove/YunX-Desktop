@@ -38,7 +38,6 @@ import androidx.compose.material.icons.outlined.Speed
 import androidx.compose.material.icons.outlined.SwapHoriz
 import androidx.compose.material.icons.outlined.SystemUpdate
 import androidx.compose.material.icons.outlined.Tune
-import androidx.compose.material.icons.outlined.VolunteerActivism
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.Card
@@ -156,7 +155,6 @@ fun SettingsScreen(
     scrollBehavior: TopAppBarScrollBehavior,
     onThemeClick: () -> Unit,
     onAboutClick: () -> Unit,
-    onSupportClick: () -> Unit,
     /** 打开「实验性功能」二级页 */
     onExperimentalClick: () -> Unit,
     /** 打开「引擎管理」二级页（下载引擎 / 视频预览引擎） */
@@ -319,8 +317,8 @@ fun SettingsScreen(
 
         SettingsItem(
             icon = Icons.Outlined.Notifications,
-            title = "通知中心下载进度",
-            description = if (showSpeed) "Windows 通知中心进度条 + 下载速度" else "Windows 通知中心仅显示进度条（隐藏速度）",
+            title = "程序坞下载进度",
+            description = if (showSpeed) "macOS 程序坞图标显示进度条 + 下载速度（速度需在系统设置 › 通知中允许 YunX-Desktop 显示角标）" else "macOS 程序坞图标仅显示进度条（隐藏速度）",
             onClick = {
                 showSpeed = !showSpeed
                 settingsRepo.notificationShowSpeed = showSpeed
@@ -525,14 +523,6 @@ fun SettingsScreen(
             description = "版本信息、支持平台与技术说明",
             onClick = onAboutClick,
             onLongClick = { showDevMenu = true } // 长按打开隐藏开发调试菜单
-        )
-
-        Spacer(modifier = Modifier.height(8.dp))
-        SettingsItem(
-            icon = Icons.Outlined.VolunteerActivism,
-            title = "支持开发",
-            description = "微信扫码捐赠，支持项目持续维护",
-            onClick = onSupportClick
         )
     }
 
@@ -1367,7 +1357,7 @@ fun SettingsScreen(
                         selected = tempMode == SettingsRepository.PROXY_MODE_SYSTEM,
                         onClick = { tempMode = SettingsRepository.PROXY_MODE_SYSTEM }
                     )
-                    // 系统代理模式：展示实际解析结果（读 Windows 系统代理设置）
+                    // 系统代理模式：展示实际解析结果（读系统代理设置）
                     if (tempMode == SettingsRepository.PROXY_MODE_SYSTEM) {
                         Text(
                             text = "当前系统代理：${describeSystemProxy(previewInfo)}",
@@ -1400,7 +1390,7 @@ fun SettingsScreen(
                     }
                     Text(
                         text = "代理用于加速 GitHub 等海外资源；不使用代理时所有请求直连。" +
-                            "系统代理取自 Windows 系统设置，仅在启动或切换设置时读取一次。" +
+                            "系统代理取自 macOS 系统设置，仅在启动或切换设置时读取一次。" +
                             "（暂不支持 PAC 脚本与绕过列表）",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

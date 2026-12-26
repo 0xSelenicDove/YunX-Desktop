@@ -7,6 +7,7 @@ import com.yunx.app.util.DiagnosticLog
 import com.yunx.app.util.Log
 import com.yunx.app.util.LogRedactor
 import com.yunx.app.util.WindowsKeepAwake
+import com.yunx.app.util.DockProgress
 import com.yunx.app.util.WindowsToastNotifier
 import com.yunx.app.data.db.DownloadTaskDao
 import com.yunx.app.data.db.DownloadTaskEntity
@@ -435,7 +436,7 @@ class DownloadManager(
     }
     private val toastMeta = ConcurrentHashMap<Long, ToastMeta>()
 
-    /** 更新 Windows 通知中心进度（聚合所有活动任务，1s 节流；非 Windows no-op） */
+    /** 更新系统下载进度（Windows 通知中心 / macOS 程序坞；聚合所有活动任务，1s 节流） */
     private fun notifyProgress(id: Long, fileName: String, new: Long, total: Long) {
         if (total <= 0) return
         // ★ 内存观测（与进度回调同频，自带 30s 节流）：已用堆超 3/4 时打一行，并把「在飞分片
@@ -463,6 +464,7 @@ class DownloadManager(
         val speed = _stats.value.values.sumOf { it.speed }
         val speedText = if (showSpeedProvider() && speed > 0) "${formatSpeed(speed)} ↓" else ""
         WindowsToastNotifier.updateProgress(doneSum, totalSum, line1, statusLine, speedText, "正在下载")
+        DockProgress.update(doneSum, totalSum, speedText)
     }
 
     private fun formatSize(bytes: Long): String {
@@ -1037,6 +1039,7 @@ class DownloadManager(
         activeTaskCount.getAndIncrement()
         if (keepAwakeProvider()) WindowsKeepAwake.acquire()
         WindowsToastNotifier.sessionStart()
+        DockProgress.sessionStart()
     }
 
     private fun onTaskFinished(id: Long) {
@@ -1045,6 +1048,7 @@ class DownloadManager(
             activeTaskCount.set(0)
             WindowsKeepAwake.release()
             WindowsToastNotifier.sessionEnd()
+            DockProgress.sessionEnd()
         }
     }
 
