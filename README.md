@@ -135,7 +135,7 @@ brew install ffmpeg
 
 ## 与 Windows 版的差异
 
-- 「检查更新」查询本仓库的 [Releases](https://github.com/0xSelenicDove/YunX-Desktop/releases)，下载 `.dmg` 后手动替换旧版本
+- 「检查更新」查询本仓库的 [Releases](https://github.com/0xSelenicDove/YunX-Desktop/releases)；点「更新并重启」会自动下载、校验并替换旧版本，也可以下载 `.dmg` 手动替换
 - 登录网页和抖音解析使用系统自带的 WebKit，应用不附带 Chromium
 - FFmpeg 不在应用内下载，改用 Homebrew / MacPorts 安装的版本；ffplay 在独立窗口播放
 - 没有「下载完成后关机」、「应用目录」储存位置和自定义窗口位置
@@ -236,7 +236,7 @@ Firefox 不加密，不会询问。
 
 ## 支持开发
 
-- **GitHub Star**：给本仓库和上游 [tidain/YunX-Desktop](https://github.com/tidain/YunX-Desktop) 点个 Star ⭐
+- **GitHub Star**：给上游 [tidain/YunX-Desktop](https://github.com/tidain/YunX-Desktop) 点个 Star ⭐
 
 - **提交 Issues**：macOS 版的 Bug 或建议请反馈到[本仓库](https://github.com/0xSelenicDove/YunX-Desktop/issues)
 

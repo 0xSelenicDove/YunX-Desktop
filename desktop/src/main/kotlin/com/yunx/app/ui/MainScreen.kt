@@ -87,6 +87,7 @@ import com.yunx.app.data.network.video.VideoMedia
 import com.yunx.app.data.network.video.VideoParseResult
 import com.yunx.app.data.network.video.VideoPlatform
 import com.yunx.app.data.download.VideoDownloads
+import com.yunx.app.data.update.MacUpdater
 import com.yunx.app.data.update.UpdateChecker
 import com.yunx.app.data.db.DownloadTaskEntity
 import com.yunx.app.data.prefs.SettingsRepository
@@ -1414,6 +1415,8 @@ fun MainScreen(
                         CloseChoice.CANCEL -> SettingsRepository.CLOSE_BEHAVIOR_ASK
                     }
                 }
+                // 没有退出：已准备好的更新留到下次退出时安装，不再自动重新打开
+                if (choice != CloseChoice.EXIT) MacUpdater.current()?.requestRelaunch(false)
                 when (choice) {
                     CloseChoice.TRAY -> {
                         // 等待弹窗淡出完成（140ms）后再隐藏窗口，

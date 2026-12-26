@@ -46,8 +46,20 @@ object UpdateChecker {
 
     data class Asset(
         val name: String,
-        val downloadUrl: String
+        val downloadUrl: String,
+        val size: Long = 0L,
+        /** GitHub API 给出的 SHA-256（小写十六进制）；没有时为 null */
+        val sha256: String? = null
     )
+
+    private val SHA256_DIGEST = Regex("sha256:([0-9a-fA-F]{64})")
+
+    /** 解析 GitHub 的摘要字段（`sha256:<64 位十六进制>`） */
+    internal fun parseSha256(digest: String): String? =
+        SHA256_DIGEST.matchEntire(digest.trim())?.groupValues?.get(1)?.lowercase()
+
+    /** 发布标签里的应用版本号：`v1.3.5-macos.2` → `1.3.5`（与 Info.plist 一致） */
+    fun baseVersion(tag: String): String = tag.trimStart('v').substringBefore('-')
 
     /** 从 Release 附件里选出适合本机处理器的 macOS 磁盘映像；没有则返回 null */
     internal fun macInstaller(
@@ -243,7 +255,14 @@ object UpdateChecker {
                 json.optJSONArray("assets")?.let { arr ->
                     for (i in 0 until arr.length()) {
                         val a = arr.optJSONObject(i) ?: continue
-                        add(Asset(a.optString("name"), a.optString("browser_download_url")))
+                        add(
+                            Asset(
+                                name = a.optString("name"),
+                                downloadUrl = a.optString("browser_download_url"),
+                                size = a.optLong("size"),
+                                sha256 = parseSha256(a.optString("digest"))
+                            )
+                        )
                     }
                 }
             }

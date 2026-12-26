@@ -23,6 +23,11 @@ import javax.swing.filechooser.FileSystemView
  */
 object DesktopActions {
 
+    /** 主窗口是否显示在屏幕上（没有隐藏到托盘，也没有最小化） */
+    fun isMainWindowShowing(): Boolean = java.awt.Frame.getFrames().any {
+        it.isShowing && it.extendedState and java.awt.Frame.ICONIFIED == 0
+    }
+
     private const val TAG = "YunX-DesktopActions"
 
     /** macOS 自带的打开命令：`-R` 在访达中选中文件，直接给目录则打开该目录 */
