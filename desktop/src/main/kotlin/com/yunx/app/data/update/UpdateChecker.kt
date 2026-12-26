@@ -26,6 +26,8 @@ object UpdateChecker {
 
     private const val TAG = "YunX-Update"
 
+    fun releasePageUrl(tag: String): String = "https://github.com/tidain/YunX-Desktop/releases/tag/$tag"
+
     /** GitHub 下载加速镜像站前缀（国内直连 GitHub 慢/失败时的兜底下载通道） */
     const val MIRROR_PREFIX = "https://cdn.gh-proxy.org/"
 

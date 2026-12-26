@@ -50,10 +50,10 @@ object FfplayManager {
 
     private const val TAG = "YunX-Ffplay"
 
-    private const val EXE_NAME = "ffplay.exe"
+    private val EXE_NAME = executableName("ffplay")
 
     /** DASH 合轨用到的可执行文件（与 ffplay 同包，一起解出来） */
-    private const val FFMPEG_EXE = "ffmpeg.exe"
+    private val FFMPEG_EXE = executableName("ffmpeg")
 
     /** ffplay 默认 UA 是 `Lavf/...`，很多平台的 CDN 会因此 403，缺省补一个 Chrome UA */
     private const val DEFAULT_UA =
@@ -128,7 +128,25 @@ object FfplayManager {
     private val privateFfmpeg: File get() = File(installDir, "bin/$FFMPEG_EXE")
 
     /** 常见安装目录（PATH 未命中时兜底） */
-    private val commonDirs: List<File> = buildList {
+    private val commonDirs: List<File> = if (isWindows()) windowsDirs() else UNIX_DIRS
+
+    /**
+     * Homebrew（Apple 芯片 / Intel）与 MacPorts。
+     * 从访达启动的应用拿不到终端里的 PATH，必须直接查这些目录。
+     */
+    internal val UNIX_DIRS: List<File>
+        get() = listOf("/opt/homebrew/bin", "/usr/local/bin", "/opt/local/bin").map(::File)
+
+    /** 应用内下载的是 Windows 包；其他系统请用户用包管理器安装（[INSTALL_COMMAND]） */
+    val canDownload: Boolean get() = isWindows()
+
+    const val INSTALL_COMMAND = "brew install ffmpeg"
+
+    /** Windows 的可执行文件带 .exe 后缀 */
+    internal fun executableName(tool: String, windows: Boolean = isWindows()): String =
+        if (windows) "$tool.exe" else tool
+
+    private fun windowsDirs(): List<File> = buildList {
         System.getenv("ProgramFiles")?.let { add(File(it, "ffmpeg/bin")) }
         System.getenv("ProgramFiles(x86)")?.let { add(File(it, "ffmpeg/bin")) }
         System.getenv("LOCALAPPDATA")?.let {
@@ -154,11 +172,10 @@ object FfplayManager {
 
     /**
      * 定位可用的 ffplay（结果带缓存）。顺序：私有目录 → PATH → 常见安装目录。
-     * 非 Windows 直接返回 null（ffplay 嵌入方案仅 Windows 生效）。
+     * 窗口嵌入仅 Windows 生效，其他系统由 ffplay 自己的窗口播放。
      */
     @Synchronized
     fun locate(forceRefresh: Boolean = false): File? {
-        if (!isWindows()) return null
         if (!forceRefresh && checked) return cached
         val found = detectExe(EXE_NAME, privateExe)
         cached = found
@@ -168,11 +185,9 @@ object FfplayManager {
 
     /**
      * 定位可用的 ffmpeg（结果带缓存），供 DASH 合轨使用。顺序同 [locate]。
-     * 非 Windows 返回 null（当前合轨兜底为纯 Java 实现，不受平台限制）。
      */
     @Synchronized
     fun locateFfmpeg(forceRefresh: Boolean = false): File? {
-        if (!isWindows()) return null
         if (!forceRefresh && checkedFfmpeg) return cachedFfmpeg
         val found = detectExe(FFMPEG_EXE, privateFfmpeg)
         cachedFfmpeg = found
@@ -233,7 +248,7 @@ object FfplayManager {
      * 依次尝试 [candidates]，全部失败返回最后一个错误；协程取消会原样抛出。
      */
     suspend fun download(onProgress: (Long, Long) -> Unit = { _, _ -> }): Result<File> {
-        if (!isWindows()) return Result.failure(IOException("仅支持 Windows"))
+        if (!canDownload) return Result.failure(IOException("请用 Homebrew 安装：$INSTALL_COMMAND"))
         return withContext(Dispatchers.IO) {
             // OkHttp 的 execute() 是阻塞的、不响应协程取消；用「看门狗」子协程在取消瞬间
             // 把所有在飞 Call 一并 cancel()，否则用户点「取消下载」会毫无反应。

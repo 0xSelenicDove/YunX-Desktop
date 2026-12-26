@@ -134,6 +134,13 @@ object DesktopActions {
      */
     fun restartApp(): Boolean {
         val exe = launcherExe() ?: return false
+        if (MacKeychain.isMac) {
+            val bundle = macAppBundle(exe) ?: return false
+            return runCatching {
+                ProcessBuilder(macRestartCommand(bundle, ProcessHandle.current().pid())).start()
+                true
+            }.getOrDefault(false)
+        }
         return runCatching {
             // 用 cmd 延迟启动：本进程马上就会退出，必须等它把文件句柄都放掉。
             // 延迟用 ping 而不是 timeout —— timeout 在 stdin 被重定向时会直接报错退出（ProcessBuilder 默认就是管道）
@@ -144,6 +151,17 @@ object DesktopActions {
             true
         }.getOrDefault(false)
     }
+
+    /** `X.app/Contents/MacOS/X` → `X.app`；不在应用包里（开发运行）时为 null */
+    internal fun macAppBundle(exe: File): File? =
+        generateSequence(exe.absoluteFile) { it.parentFile }.firstOrNull { it.name.endsWith(".app") }
+
+    /** 等本进程退出（最多 30 秒）后重新打开应用；路径走参数传递，不拼进脚本 */
+    internal fun macRestartCommand(bundle: File, pid: Long): List<String> = listOf(
+        "/bin/sh", "-c",
+        "i=0; while kill -0 \"\$1\" 2>/dev/null && [ \$i -lt 150 ]; do sleep 0.2; i=\$((i+1)); done; exec $MAC_OPEN \"\$2\"",
+        "yunx-restart", pid.toString(), bundle.absolutePath
+    )
 
     /** 当前系统是否支持 [shutdownComputer]；不支持时界面不显示「完成后关机」开关 */
     val canShutdownComputer: Boolean get() = WindowsTitleBar.isWindows
@@ -198,8 +216,7 @@ object DesktopActions {
         if (isMac) {
             val dialog = FileDialog(null as Frame?, "选择文件夹", FileDialog.LOAD)
             dialog.isMultipleMode = false
-            System.setProperty("apple.awt.fileDialogForDirectories", "true")
-            dialog.isVisible = true
+            withDirectoryDialog { dialog.isVisible = true }
             val dir = dialog.directory
             val file = dialog.file
             dialog.dispose()
@@ -220,6 +237,18 @@ object DesktopActions {
 
         return swingDirectoryChooser()
     }
+
+    /** 该属性对整个进程生效：用完必须清掉，否则之后的「选择文件」也只能选文件夹 */
+    internal fun withDirectoryDialog(show: () -> Unit) {
+        System.setProperty(MAC_DIRECTORY_DIALOG, "true")
+        try {
+            show()
+        } finally {
+            System.clearProperty(MAC_DIRECTORY_DIALOG)
+        }
+    }
+
+    internal const val MAC_DIRECTORY_DIALOG = "apple.awt.fileDialogForDirectories"
 
     /** 旧式 Swing 目录选择器（回退用） */
     private fun swingDirectoryChooser(): String? = runCatching {

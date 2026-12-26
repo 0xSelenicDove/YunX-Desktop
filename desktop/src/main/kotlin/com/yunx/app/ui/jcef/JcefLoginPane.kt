@@ -364,7 +364,7 @@ fun AutoImportCookieButton(
             errorMsg = null
             val found = withContext(Dispatchers.IO) {
                 val domains = BrowserCookieImporter.domainSuffixes(platform)
-                BrowserCookieImporter.discoverBrowsers().mapNotNull { browser ->
+                BrowserCookieImporter.discoverBrowsers().flatMap { browser ->
                     BrowserCookieImporter.importFrom(browser, domains)
                 }
             }
@@ -372,7 +372,11 @@ fun AutoImportCookieButton(
             scanning = false
             if (found.isEmpty()) {
                 errorMsg = "未在本机浏览器中找到该平台的登录 Cookie。\n" +
-                    "提示：需先在浏览器中登录过对应网盘；Chrome/Edge 较新版本因安全限制可能无法读取，可尝试 Firefox 或 360 浏览器。"
+                    if (com.yunx.app.data.security.MacKeychain.isMac) {
+                        "提示：需先在浏览器中登录过对应网盘；读取 Chrome / Edge 等浏览器时，系统会询问是否允许访问钥匙串，需选择允许。"
+                    } else {
+                        "提示：需先在浏览器中登录过对应网盘；Chrome/Edge 较新版本因安全限制可能无法读取，可尝试 Firefox 或 360 浏览器。"
+                    }
             }
         }
     }

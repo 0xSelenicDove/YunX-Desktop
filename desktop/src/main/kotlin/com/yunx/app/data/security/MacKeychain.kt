@@ -42,14 +42,20 @@ internal object MacKeychain {
     private fun <T> query(id: String, key: ByteArray? = null, read: Boolean = false, action: (Pointer) -> T): T {
         if (!isMac) throw Unavailable("This credential key requires macOS Keychain")
         require(UUID.fromString(id).toString() == id) { "Invalid Keychain reference" }
+        return itemQuery(SERVICE, id, key, read, action)
+    }
+
+    private fun <T> itemQuery(
+        service: String, account: String?, key: ByteArray? = null, read: Boolean = false, action: (Pointer) -> T
+    ): T {
         val dict = cf.CFDictionaryCreateMutable(null, NativeLong(0), null, null)
         val owned = mutableListOf<Pointer>()
         fun string(value: String) = cf.CFStringCreateWithCString(null, value, 0x08000100).also { owned.add(it) }
         fun put(name: String, value: Pointer) = cf.CFDictionarySetValue(dict, constant(name), value)
         try {
             put("kSecClass", constant("kSecClassGenericPassword"))
-            put("kSecAttrService", string(SERVICE))
-            put("kSecAttrAccount", string(id))
+            put("kSecAttrService", string(service))
+            if (account != null) put("kSecAttrAccount", string(account))
             if (key != null) {
                 put("kSecAttrLabel", string("YunX Desktop credential key"))
                 put("kSecValueData", cf.CFDataCreate(null, key, NativeLong(key.size.toLong())).also { owned.add(it) })
@@ -73,13 +79,27 @@ internal object MacKeychain {
         return id
     }
 
-    fun read(id: String): ByteArray = query(id, read = true) {
+    fun read(id: String): ByteArray = query(id, read = true) { dict ->
+        copyData(dict).also {
+            if (it.size != 32) throw Unavailable("Invalid Keychain credential key length")
+        }
+    }
+
+    /**
+     * Reads another app's generic password. macOS asks the user before handing it over, so call this only
+     * for something the user just requested, and off the UI thread: it blocks until they answer.
+     */
+    fun readForeignPassword(service: String): ByteArray {
+        if (!isMac) throw Unavailable("Requires macOS Keychain")
+        return itemQuery(service, account = null, read = true) { copyData(it) }
+    }
+
+    private fun copyData(query: Pointer): ByteArray {
         val result = PointerByReference()
-        check(security.SecItemCopyMatching(it, result))
-        val data = result.value ?: throw Unavailable("Keychain returned no credential key")
+        check(security.SecItemCopyMatching(query, result))
+        val data = result.value ?: throw Unavailable("Keychain returned no data")
         try {
-            if (cf.CFDataGetLength(data).toLong() != 32L) throw Unavailable("Invalid Keychain credential key length")
-            cf.CFDataGetBytePtr(data).getByteArray(0, 32)
+            return cf.CFDataGetBytePtr(data).getByteArray(0, cf.CFDataGetLength(data).toInt())
         } finally {
             cf.CFRelease(data)
         }

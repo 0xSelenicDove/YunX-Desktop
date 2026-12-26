@@ -1,5 +1,6 @@
 package com.yunx.app.data.gopeed
 
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.data.network.GitHubMirror
 import com.yunx.app.data.network.HttpClients
 import com.yunx.app.data.update.UpdateChecker
@@ -24,7 +25,7 @@ import kotlin.coroutines.coroutineContext
  * `gopeed-web-<版本>-windows-<架构>.zip`（无界面 web/服务端版），下载 → 校验 → 交给
  * [GopeedEngine.installFromArchive] 解包导入。
  *
- * 与上游 Android 版的差别：上游从私有内核仓库取 4 个 ABI 的 AAR；桌面直接取官方 Windows 包，
+ * 与上游 Android 版的差别：上游从私有内核仓库取 4 个 ABI 的 AAR；桌面直接取官方 Windows / macOS 包，
  * 架构按 `os.arch` 映射（amd64 / arm64），官方包名后缀与之一一对应。
  *
  * 下载走项目既有的 [HttpClients.downloadClient]（跟随代理设置）；镜像前缀沿用「GitHub 下载镜像」
@@ -80,13 +81,15 @@ object GopeedKernelProvisioner {
         val digest: String
     )
 
-    /** 本机对应的官方包架构后缀：x86_64 → amd64，aarch64 → arm64 */
-    private fun archSuffix(): String {
-        val arch = System.getProperty("os.arch").orEmpty().lowercase()
-        return when {
-            arch.contains("aarch64") || arch.contains("arm64") -> "arm64"
-            else -> "amd64"
-        }
+    /** 本机对应的官方包名，如 `gopeed-web-v2.0.0-macos-arm64.zip` */
+    internal fun assetName(
+        tag: String,
+        isMac: Boolean = MacKeychain.isMac,
+        osArch: String = System.getProperty("os.arch").orEmpty()
+    ): String {
+        val platform = if (isMac) "macos" else "windows"
+        val arch = osArch.lowercase().let { if ("aarch64" in it || "arm64" in it) "arm64" else "amd64" }
+        return "$ASSET_PREFIX$tag-$platform-$arch$ASSET_ARCH_SUFFIX"
     }
 
     /**
@@ -98,12 +101,12 @@ object GopeedKernelProvisioner {
         val json = fetchLatestJson()
         val tag = json.optString("tag_name")
         if (tag.isBlank()) throw IllegalStateException("官方 Release 缺少版本号")
-        val wanted = "$ASSET_PREFIX$tag-windows-${archSuffix()}$ASSET_ARCH_SUFFIX"
+        val wanted = assetName(tag)
         val asset = json.optJSONArray("assets")?.let { arr ->
             (0 until arr.length())
                 .mapNotNull { arr.optJSONObject(it) }
                 .firstOrNull { it.optString("name").equals(wanted, ignoreCase = true) }
-        } ?: throw IllegalStateException("官方 Release（$tag）里没有 Windows 内核包 $wanted")
+        } ?: throw IllegalStateException("官方 Release（$tag）里没有适合本机的内核包 $wanted")
         val direct = asset.optString("browser_download_url")
         if (direct.isBlank()) throw IllegalStateException("内核包缺少下载地址")
         Plan(

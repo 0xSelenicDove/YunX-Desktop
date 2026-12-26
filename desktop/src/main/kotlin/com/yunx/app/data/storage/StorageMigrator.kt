@@ -60,7 +60,7 @@ object StorageMigrator {
      */
     fun checkDatabaseTarget(target: File): String? {
         if (File(target, "yunx.db").isFile) {
-            return "目标目录已存在数据库文件（yunx.db），请换一个空目录，或先在资源管理器里把它移走"
+            return "目标目录已存在数据库文件（yunx.db），请换一个空目录，或先把它移到别处"
         }
         return checkWritable(target)
     }

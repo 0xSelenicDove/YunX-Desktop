@@ -76,6 +76,7 @@ object AppContext {
         migrateLegacyDataDir()
         listOf(dataDir, dbDir, cacheDir, downloadTmpDir, mergeDir, filesDir).forEach { it.mkdirs() }
         cleanupMigratedStorage()
+        com.yunx.app.util.BrowserCookieImporter.deleteStaleCopies(cacheDir)
     }
 
     /** 「应用所在目录」预设对应的目标目录：<应用根>/data（不直接写在程序根目录里，避免和 app/ runtime/ 混在一起） */

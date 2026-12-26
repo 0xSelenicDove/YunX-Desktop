@@ -2,6 +2,7 @@ package com.yunx.app.util
 
 import com.sun.jna.platform.win32.Crypt32Util
 import com.yunx.app.AppContext
+import com.yunx.app.data.security.MacKeychain
 import java.io.File
 import java.sql.DriverManager
 
@@ -12,11 +13,14 @@ import java.sql.DriverManager
  *   Network\Cookies（SQLite）中的 encrypted_value 为 "v10" 前缀 + Windows DPAPI 加密载荷，
  *   用 CryptUnprotectData 解密（同一 Windows 用户下可解）。
  *   "v20" 前缀为「应用绑定加密」（Chrome 127+ / 较新 Edge），本应用无法解密 → 跳过该 Cookie。
+ *   macOS 的加密方式不同，见 [MacChromiumCookies]。
  * - Firefox：cookies.sqlite 中 value 为明文，直接读取。
  */
 object BrowserCookieImporter {
 
     private const val TAG = "YunX-Cookie"
+    private const val COPY_PREFIX = "browser-cookies-"
+    private val DB_SUFFIXES = listOf("", "-wal", "-shm")
 
     enum class Kind { CHROMIUM, FIREFOX }
 
@@ -24,7 +28,9 @@ object BrowserCookieImporter {
         val id: String,
         val displayName: String,
         val kind: Kind,
-        val profileDirs: List<File>
+        val profileDirs: List<File>,
+        /** macOS：该浏览器在钥匙串里保存 Cookie 密钥的条目名 */
+        val keychainService: String? = null
     )
 
     data class FoundCookies(
@@ -45,6 +51,7 @@ object BrowserCookieImporter {
 
     /** 发现本机已安装浏览器的 Cookie 库目录（存在 cookies 文件才算） */
     fun discoverBrowsers(): List<BrowserInfo> {
+        if (MacKeychain.isMac) return MacChromiumCookies.discoverBrowsers(File(System.getProperty("user.home")))
         val local = System.getenv("LOCALAPPDATA")?.let { File(it) } ?: return emptyList()
         val roaming = System.getenv("APPDATA")?.let { File(it) } ?: return emptyList()
         val out = mutableListOf<BrowserInfo>()
@@ -89,34 +96,62 @@ object BrowserCookieImporter {
         return out
     }
 
-    /** 从指定浏览器导入指定平台的 Cookie；未找到返回 null */
-    fun importFrom(browser: BrowserInfo, domains: List<String>): FoundCookies? =
+    /** 从指定浏览器导入指定平台的 Cookie；每个有匹配 Cookie 的用户配置各返回一项，由用户挑选 */
+    fun importFrom(browser: BrowserInfo, domains: List<String>): List<FoundCookies> =
         when (browser.kind) {
-            Kind.CHROMIUM -> importChromium(browser, domains)
+            Kind.CHROMIUM -> importChromium(browser, domains, chromiumDecryptor(browser))
             Kind.FIREFOX -> importFirefox(browser, domains)
         }
 
     // ---------- Chromium ----------
 
-    private fun importChromium(browser: BrowserInfo, domains: List<String>): FoundCookies? {
-        for (root in browser.profileDirs) {
-            val cookiesFile = File(root, "Network\\Cookies")
-            if (!cookiesFile.exists()) continue
-            val copy = File(AppContext.cacheDir, "browser-cookies-${System.nanoTime()}.db")
-            try {
-                cookiesFile.copyTo(copy, overwrite = true)
-                val cookie = extractChromium(copy, domains) ?: continue
-                return FoundCookies(browser.displayName, cookie, cookie.split(';').size)
-            } catch (e: Exception) {
-                Log.w(TAG, "读取 ${browser.displayName} Cookie 失败: ${e.message}")
-            } finally {
-                runCatching { copy.delete() }
-            }
-        }
-        return null
+    private fun chromiumDecryptor(browser: BrowserInfo): (String, ByteArray) -> String? =
+        browser.keychainService
+            ?.let { MacChromiumCookies.decryptor { MacKeychain.readForeignPassword(it) } }
+            ?: { _, bytes -> decryptChromiumValue(bytes) }
+
+    internal fun importChromium(
+        browser: BrowserInfo, domains: List<String>, decrypt: (String, ByteArray) -> String?
+    ): List<FoundCookies> = browser.profileDirs.mapNotNull { profile ->
+        val source = chromiumCookieFile(profile) ?: return@mapNotNull null
+        readCopy(browser, profile, source) { extractChromium(it, domains, decrypt) }
     }
 
-    private fun extractChromium(dbFile: File, domains: List<String>): String? {
+    /** 浏览器运行时会占用原文件，所以读取副本；副本含敏感数据，用完即删 */
+    private fun readCopy(
+        browser: BrowserInfo, profile: File, source: File, extract: (File) -> String?
+    ): FoundCookies? {
+        val copy = File(AppContext.cacheDir, "$COPY_PREFIX${System.nanoTime()}.db")
+        val copies = DB_SUFFIXES.map { File(copy.path + it) }
+        // 等待钥匙串授权时用户可能直接退出应用，此时 finally 不会执行
+        copies.forEach { it.deleteOnExit() }
+        return try {
+            source.copyTo(copy, overwrite = true)
+            // 浏览器运行时，最近的登录可能还在 WAL 里
+            File("${source.path}-wal").takeIf { it.isFile }?.copyTo(File("${copy.path}-wal"), overwrite = true)
+            val cookie = extract(copy) ?: return null
+            val name = if (browser.profileDirs.size > 1) "${browser.displayName}（${profile.name}）" else browser.displayName
+            FoundCookies(name, cookie, cookie.split(';').size)
+        } catch (e: Exception) {
+            Log.w(TAG, "读取 ${browser.displayName} Cookie 失败: ${e.message}")
+            null
+        } finally {
+            copies.forEach { it.delete() }
+        }
+    }
+
+    /** 清掉上次被强制结束时残留的副本（应用启动时调用） */
+    fun deleteStaleCopies(dir: File) {
+        dir.listFiles { f -> f.isFile && f.name.startsWith(COPY_PREFIX) }?.forEach { it.delete() }
+    }
+
+    /** 新版在 Network 子目录，旧版直接在配置目录 */
+    internal fun chromiumCookieFile(profile: File): File? =
+        listOf(File(profile, "Network/Cookies"), File(profile, "Cookies")).firstOrNull { it.isFile }
+
+    internal fun extractChromium(
+        dbFile: File, domains: List<String>, decrypt: (String, ByteArray) -> String?
+    ): String? {
         Class.forName("org.sqlite.JDBC")
         DriverManager.getConnection("jdbc:sqlite:${dbFile.absolutePath}").use { conn ->
             val likeClause = domains.joinToString(" OR ") { "host_key LIKE ?" }
@@ -128,7 +163,7 @@ object BrowserCookieImporter {
                     val pairs = mutableListOf<String>()
                     while (rs.next()) {
                         val name = rs.getString(2)
-                        val value = decryptChromiumValue(rs.getBytes(3)) ?: continue
+                        val value = decrypt(rs.getString(1), rs.getBytes(3) ?: continue) ?: continue
                         if (name.isNotBlank()) pairs += "$name=$value"
                     }
                     if (pairs.isEmpty()) return null
@@ -165,23 +200,11 @@ object BrowserCookieImporter {
 
     // ---------- Firefox ----------
 
-    private fun importFirefox(browser: BrowserInfo, domains: List<String>): FoundCookies? {
-        for (profile in browser.profileDirs) {
-            val dbFile = File(profile, "cookies.sqlite")
-            if (!dbFile.exists()) continue
-            val copy = File(AppContext.cacheDir, "ff-cookies-${System.nanoTime()}.db")
-            try {
-                dbFile.copyTo(copy, overwrite = true)
-                val cookie = extractFirefox(copy, domains) ?: continue
-                return FoundCookies(browser.displayName, cookie, cookie.split(';').size)
-            } catch (e: Exception) {
-                Log.w(TAG, "读取 Firefox Cookie 失败: ${e.message}")
-            } finally {
-                runCatching { copy.delete() }
-            }
+    internal fun importFirefox(browser: BrowserInfo, domains: List<String>): List<FoundCookies> =
+        browser.profileDirs.mapNotNull { profile ->
+            val source = File(profile, "cookies.sqlite").takeIf { it.isFile } ?: return@mapNotNull null
+            readCopy(browser, profile, source) { extractFirefox(it, domains) }
         }
-        return null
-    }
 
     private fun extractFirefox(dbFile: File, domains: List<String>): String? {
         Class.forName("org.sqlite.JDBC")

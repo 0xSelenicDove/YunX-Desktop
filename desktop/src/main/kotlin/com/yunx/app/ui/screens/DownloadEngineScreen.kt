@@ -203,13 +203,13 @@ fun DownloadEngineScreen(
         provisionJob?.cancel()
     }
 
-    /** 导入本地内核（官方 zip 或裸 gopeed.exe） */
+    /** 导入本地内核（官方 zip 或裸可执行文件） */
     fun importKernel() {
         scope.launch {
             val path = withContext(Dispatchers.IO) {
                 DesktopActions.pickFile(
                     filters = listOf(
-                        "Gopeed 内核 (*.zip;*.exe)" to "*.zip;*.exe",
+                        "Gopeed 内核" to GopeedEngine.importPattern,
                         "所有文件 (*.*)" to "*.*"
                     )
                 )
@@ -391,7 +391,7 @@ fun DownloadEngineScreen(
                             kernelVersion?.let { append(" · 核心版本 $it") }
                         }
                     } else {
-                        "未导入（需要官方 windows 版内核）"
+                        "未导入（需要官方 ${GopeedEngine.platformName} 版内核）"
                     }
                 )
                 Spacer(Modifier.height(6.dp))
@@ -417,7 +417,7 @@ fun DownloadEngineScreen(
                     ) {
                         Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("导入本地内核（.zip / .exe）")
+                        Text("导入本地内核（${GopeedEngine.importLabel}）")
                     }
                 } else {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -573,8 +573,13 @@ fun DownloadEngineScreen(
                     }
                     Spacer(Modifier.height(8.dp))
                     Text(
-                        text = "影响解析页的在线预览与哔哩哔哩等分轨视频的合轨。FFplay 由 FFmpeg 精简版提供，" +
-                            "不随安装包发布，需要在这里下载；本机已装 FFmpeg（PATH / 常见目录）时会自动命中。",
+                        text = "影响解析页的在线预览与哔哩哔哩等分轨视频的合轨。" +
+                            if (FfplayManager.canDownload) {
+                                "FFplay 由 FFmpeg 精简版提供，不随安装包发布，需要在这里下载；" +
+                                    "本机已装 FFmpeg（PATH / 常见目录）时会自动命中。"
+                            } else {
+                                "FFplay 由 FFmpeg 提供，会自动使用本机用 Homebrew 或 MacPorts 安装的版本，并在独立窗口播放。"
+                            },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -603,10 +608,28 @@ fun DownloadEngineScreen(
                     }
 
                     Spacer(Modifier.height(10.dp))
-                    KeyValueRow("FFplay 状态", ffplayPath ?: "未检测到（可下载 FFmpeg 精简版，约 50–90MB）")
+                    KeyValueRow("FFplay 状态", ffplayPath ?: if (FfplayManager.canDownload) "未检测到（可下载 FFmpeg 精简版，约 50–90MB）" else "未检测到（在终端运行 ${FfplayManager.INSTALL_COMMAND}）")
 
                     Spacer(Modifier.height(14.dp))
-                    if (ffmpegDownloading) {
+                    if (!FfplayManager.canDownload) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            OutlinedButton(onClick = {
+                                scope.launch {
+                                    ffplayPath = withContext(Dispatchers.IO) {
+                                        FfplayManager.locateFfmpeg(forceRefresh = true)
+                                        FfplayManager.locate(forceRefresh = true)?.absolutePath
+                                    }
+                                    SnackbarController.show(if (ffplayPath != null) "已检测到 FFmpeg" else "仍未检测到 FFmpeg")
+                                }
+                            }) { Text("重新检测") }
+                            if (ffplayPath == null) {
+                                OutlinedButton(onClick = {
+                                    DesktopActions.copyToClipboard(FfplayManager.INSTALL_COMMAND)
+                                    SnackbarController.show("已复制安装命令")
+                                }) { Text("复制安装命令") }
+                            }
+                        }
+                    } else if (ffmpegDownloading) {
                         LinearProgressIndicator(
                             progress = {
                                 if (ffmpegTotal > 0) {
@@ -787,7 +810,7 @@ fun DownloadEngineScreen(
                     ) {
                         Icon(Icons.Outlined.UploadFile, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(8.dp))
-                        Text("导入本地内核（.zip / .exe）")
+                        Text("导入本地内核（${GopeedEngine.importLabel}）")
                     }
                 }
             },

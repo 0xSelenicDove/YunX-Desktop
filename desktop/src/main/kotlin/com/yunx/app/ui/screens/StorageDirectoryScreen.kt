@@ -75,6 +75,7 @@ import com.yunx.app.data.prefs.SettingsRepository
 import com.yunx.app.data.security.DbEncryptionLevel
 import com.yunx.app.data.security.DbEncryptionManager
 import com.yunx.app.data.storage.StorageMigrator
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.data.storage.StoragePreset
 import com.yunx.app.ui.BackHandler
 import com.yunx.app.ui.SnackbarController
@@ -725,7 +726,7 @@ private fun PresetChips(
     onPickCustom: () -> Unit
 ) {
     val current = when {
-        samePath(configured, appDir) -> StoragePreset.APP_DIR
+        !MacKeychain.isMac && samePath(configured, appDir) -> StoragePreset.APP_DIR
         samePath(configured, defaultDir) -> StoragePreset.DEFAULT
         else -> StoragePreset.CUSTOM
     }
@@ -740,11 +741,14 @@ private fun PresetChips(
             selected = current == StoragePreset.DEFAULT,
             modifier = Modifier.weight(1f)
         ) { onPick(defaultDir) }
-        PresetChip(
-            label = "应用目录",
-            selected = current == StoragePreset.APP_DIR,
-            modifier = Modifier.weight(1f)
-        ) { onPick(appDir) }
+        // macOS 的应用目录在 .app 包内：更新应用会连数据一起替换掉，还会破坏签名
+        if (!MacKeychain.isMac) {
+            PresetChip(
+                label = "应用目录",
+                selected = current == StoragePreset.APP_DIR,
+                modifier = Modifier.weight(1f)
+            ) { onPick(appDir) }
+        }
         PresetChip(
             label = "自定义",
             selected = current == StoragePreset.CUSTOM,

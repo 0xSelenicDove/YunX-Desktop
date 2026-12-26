@@ -1,6 +1,7 @@
 package com.yunx.app.data.gopeed
 
 import com.yunx.app.AppContext
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.data.download.DownloadPlatform
 import com.yunx.app.data.prefs.SettingsRepository
 import com.yunx.app.util.Log
@@ -63,7 +64,13 @@ object GopeedEngine {
 
     private const val TAG = "GopeedEngine"
     private const val DIR_NAME = "gopeed"
-    private const val EXE_NAME = "gopeed.exe"
+    private val EXE_NAME = if (MacKeychain.isMac) "gopeed" else "gopeed.exe"
+
+    val platformName: String = if (MacKeychain.isMac) "macOS" else "Windows"
+
+    /** 「导入本地内核」可选的文件 */
+    val importPattern: String = if (MacKeychain.isMac) "*.zip;gopeed" else "*.zip;*.exe"
+    val importLabel: String = if (MacKeychain.isMac) ".zip / gopeed" else ".zip / .exe"
     private const val BIN_DIR_NAME = "bin"
 
     /** 引擎 HTTP 协议的默认 UA（与 gopeed 自带默认一致）：任务未自带 UA 时使用，避免空 UA 被 CDN 限速 */
@@ -146,7 +153,7 @@ object GopeedEngine {
     /**
      * 从内核压缩包 / 可执行文件导入内核，支持：
      * - `.zip`（官方 `gopeed-web-<ver>-windows-amd64.zip`）：在包内按名找 `gopeed.exe`（任意层级）；
-     * - `.exe`：直接作为内核拷入。
+     * - `.exe`（macOS 为无后缀的 `gopeed`）：直接作为内核拷入。
      * 导入前会先停掉正在运行的引擎（否则 exe 被占用、写入失败）。
      * @return 安装后的内核文件
      */
@@ -173,11 +180,16 @@ object GopeedEngine {
                 }
             }
             if (!found) {
-                throw IllegalStateException("压缩包里没有找到 $EXE_NAME（请使用 Gopeed 官方 windows-amd64 包）")
+                throw IllegalStateException("压缩包里没有找到 $EXE_NAME（请使用官方 ${GopeedKernelProvisioner.assetName("版本号")}）")
             }
         } else {
+            require(!MacKeychain.isMac || archive.extension.lowercase() !in setOf("dmg", "exe")) {
+                "请导入官方 ${GopeedKernelProvisioner.assetName("版本号")} 或其中的 $EXE_NAME"
+            }
             archive.copyTo(target, overwrite = true)
         }
+        // 解压 / 复制不会保留可执行权限（Windows 无此概念，恒为 true）
+        if (!target.canExecute()) target.setExecutable(true)
         lastError = null
         _state.value = State.INSTALLED
         Log.i(TAG, "内核已导入：${target.absolutePath}（${kernelSize()} 字节）")

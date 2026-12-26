@@ -30,10 +30,12 @@ import androidx.compose.ui.unit.dp
 import com.mikepenz.markdown.m3.Markdown
 import com.yunx.app.data.network.GitHubMirror
 import com.yunx.app.data.prefs.SettingsRepository
+import com.yunx.app.data.security.MacKeychain
 import com.yunx.app.data.update.UpdateChecker
 import com.yunx.app.ui.components.FadeAlertDialog
 import com.yunx.app.ui.components.GitHubMarkdownImageTransformer
 import com.yunx.app.ui.theme.compactMarkdownTypography
+import com.yunx.app.util.DesktopActions
 
 /**
  * 发现新版本弹窗：标题 + 当前/最新版本 + 更新说明（Markdown 渲染、可滚动限高）+ 下载更新 / 稍后 / 不再提示该版本。
@@ -59,8 +61,10 @@ fun UpdateDialog(
      */
     mandatory: Boolean = false
 ) {
-    val exeAsset = release.assets.firstOrNull { it.name.endsWith(".exe", true) }
-    val zipAsset = release.assets.firstOrNull { it.name.endsWith(".zip", true) }
+    // 官方 Release 只有 Windows 安装包，macOS 上不提供下载，改为引导到发布页
+    val windowsAssets = if (MacKeychain.isMac) emptyList() else release.assets
+    val exeAsset = windowsAssets.firstOrNull { it.name.endsWith(".exe", true) }
+    val zipAsset = windowsAssets.firstOrNull { it.name.endsWith(".zip", true) }
     // 说明里的图片复用 README 的自研加载器（无 Coil，走 GitHubMirror 统一镜像加速）
     GitHubMarkdownImageTransformer.mirrorPrefix = GitHubMirror.activePrefix()
     // 紧凑字号：与 README 共用同一份排版（见 ui/theme/Type.kt）
@@ -226,7 +230,16 @@ fun UpdateDialog(
                         }
                     }
                 }
-                if (exeAsset == null && zipAsset == null) {
+                if (MacKeychain.isMac) {
+                    Text(
+                        text = "官方未提供 macOS 安装包，需要用新版源码重新构建。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    TextButton(onClick = { DesktopActions.openUrl(UpdateChecker.releasePageUrl(release.tagName)) }) {
+                        Text("打开发布页")
+                    }
+                } else if (exeAsset == null && zipAsset == null) {
                     Text(
                         text = "该版本未提供安装包",
                         style = MaterialTheme.typography.bodySmall,

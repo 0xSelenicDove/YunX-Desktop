@@ -49,6 +49,7 @@ import androidx.compose.ui.unit.dp
 import com.sun.jna.platform.win32.WinDef
 import com.yunx.app.data.network.video.VideoMedia
 import com.yunx.app.data.preview.FfplayManager
+import com.yunx.app.util.DesktopActions
 import com.yunx.app.data.preview.FfplayWindowFx
 import com.yunx.app.util.Log
 import kotlinx.coroutines.CancellationException
@@ -90,7 +91,11 @@ internal fun FfplayPlayer(
 
     when {
         current == null -> FfplayUnavailablePanel(
-            onInstalled = { exe = FfplayManager.locate(forceRefresh = true) }
+            onInstalled = {
+                // 合轨用的 ffmpeg 也可能缓存过「未找到」，一起刷新
+                FfplayManager.locateFfmpeg(forceRefresh = true)
+                exe = FfplayManager.locate(forceRefresh = true)
+            }
         )
 
         url == null -> Box(
@@ -186,7 +191,7 @@ private fun FfplayStage(
                 }
 
                 else -> Text(
-                    text = controller.statusText,
+                    text = controller.statusText.ifEmpty { STANDALONE_HINT },
                     color = Color(0xFF9E9E9E),
                     style = MaterialTheme.typography.bodyMedium
                 )
@@ -231,12 +236,15 @@ private fun FfplayControls(
             .padding(horizontal = 12.dp, vertical = 6.dp)
     ) {
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = { controller.togglePlayPause() }) {
-                Icon(
-                    imageVector = if (controller.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
-                    contentDescription = if (controller.playing) "暂停" else "播放",
-                    tint = Color.White
-                )
+            // 按键转发只能发给嵌入的 Windows 窗口；独立窗口里由 ffplay 自己响应快捷键
+            if (FfplayManager.isWindows()) {
+                IconButton(onClick = { controller.togglePlayPause() }) {
+                    Icon(
+                        imageVector = if (controller.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                        contentDescription = if (controller.playing) "暂停" else "播放",
+                        tint = Color.White
+                    )
+                }
             }
             Text(
                 text = formatTime(positionMs),
@@ -262,19 +270,21 @@ private fun FfplayControls(
                 style = MaterialTheme.typography.labelMedium
             )
             Spacer(Modifier.width(4.dp))
-            IconButton(onClick = { controller.toggleMute() }) {
-                Icon(
-                    imageVector = if (controller.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
-                    contentDescription = if (controller.muted) "取消静音" else "静音",
-                    tint = Color.White
-                )
-            }
-            IconButton(onClick = onToggleFullscreen) {
-                Icon(
-                    imageVector = if (fullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
-                    contentDescription = if (fullscreen) "退出全屏" else "全屏",
-                    tint = Color.White
-                )
+            if (FfplayManager.isWindows()) {
+                IconButton(onClick = { controller.toggleMute() }) {
+                    Icon(
+                        imageVector = if (controller.muted) Icons.AutoMirrored.Rounded.VolumeOff else Icons.AutoMirrored.Rounded.VolumeUp,
+                        contentDescription = if (controller.muted) "取消静音" else "静音",
+                        tint = Color.White
+                    )
+                }
+                IconButton(onClick = onToggleFullscreen) {
+                    Icon(
+                        imageVector = if (fullscreen) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                        contentDescription = if (fullscreen) "退出全屏" else "全屏",
+                        tint = Color.White
+                    )
+                }
             }
             IconButton(onClick = onClose) {
                 Icon(Icons.Rounded.Close, contentDescription = "关闭预览", tint = Color.White)
@@ -289,6 +299,26 @@ private fun FfplayControls(
                 modifier = Modifier.padding(bottom = 2.dp)
             )
         }
+    }
+}
+
+/** 视频在 ffplay 自己的窗口里播放时，应用内视频区显示的说明 */
+private const val STANDALONE_HINT = "正在 FFplay 窗口中播放\n在该窗口按 P 暂停、M 静音、F 全屏"
+
+/** macOS：没有可一键下载的包，引导用 Homebrew 安装 */
+@Composable
+private fun HomebrewInstallHint(onRecheck: () -> Unit) {
+    Text(
+        text = "在线预览（边下边播）需要 FFmpeg。请在「终端」运行：\n${FfplayManager.INSTALL_COMMAND}",
+        color = Color(0xFF9E9E9E),
+        style = MaterialTheme.typography.bodyMedium,
+        textAlign = TextAlign.Center
+    )
+    Spacer(Modifier.height(16.dp))
+    Row {
+        Button(onClick = { DesktopActions.copyToClipboard(FfplayManager.INSTALL_COMMAND) }) { Text("复制命令") }
+        Spacer(Modifier.width(8.dp))
+        TextButton(onClick = onRecheck) { Text("重新检测") }
     }
 }
 
@@ -313,6 +343,10 @@ private fun FfplayUnavailablePanel(onInstalled: () -> Unit) {
             style = MaterialTheme.typography.titleMedium
         )
         Spacer(Modifier.height(8.dp))
+        if (!FfplayManager.canDownload) {
+            HomebrewInstallHint(onRecheck = onInstalled)
+            return@Column
+        }
         Text(
             text = "在线预览（边下边播）需要 ffplay。可一键下载 FFmpeg 精简版到本应用私有目录，" +
                 "不会改动系统环境变量。",
@@ -517,7 +551,7 @@ private class FfplayPreviewController(
             if (process === p && !disposed) {
                 embedded = false
                 frozenFrame = null
-                statusText = "FFplay 已在独立窗口播放"
+                statusText = ""
             }
             return
         }
