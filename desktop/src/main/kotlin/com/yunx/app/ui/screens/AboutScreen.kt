@@ -594,12 +594,12 @@ private fun GitHubCard() {
     }
 }
 
-/** PC 版仓库入口卡片 */
+/** 桌面版仓库入口卡片：macOS 指向移植仓库，其它系统指向上游 */
 @Composable
 private fun DesktopRepoCard() {
     Card(
         onClick = {
-            DesktopActions.openUrl("https://github.com/tidain/YunX-Desktop")
+            DesktopActions.openUrl(UpdateChecker.repoUrl())
         },
         modifier = Modifier.fillMaxWidth(),
         shape = MaterialTheme.shapes.large,
@@ -630,12 +630,12 @@ private fun DesktopRepoCard() {
             Spacer(modifier = Modifier.width(14.dp))
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "PC 版仓库",
+                    text = if (MacKeychain.isMac) "macOS 版仓库" else "PC 版仓库",
                     style = MaterialTheme.typography.titleMedium,
                     fontWeight = FontWeight.Medium
                 )
                 Text(
-                    text = "github.com/tidain/YunX-Desktop",
+                    text = UpdateChecker.repoUrl().removePrefix("https://"),
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )

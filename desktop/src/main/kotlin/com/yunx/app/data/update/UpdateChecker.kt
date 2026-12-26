@@ -26,6 +26,9 @@ object UpdateChecker {
     /** 当前系统的安装包发布在哪个仓库 */
     internal fun releaseRepo(isMac: Boolean = MacKeychain.isMac): String = if (isMac) MAC_REPO else UPSTREAM_REPO
 
+    /** 当前系统版本的仓库主页（关于页、引导页的仓库入口） */
+    fun repoUrl(isMac: Boolean = MacKeychain.isMac): String = "https://github.com/${releaseRepo(isMac)}"
+
     private val RELEASES_LATEST_URL = "https://api.github.com/repos/${releaseRepo()}/releases/latest"
 
     /** Release 列表（按发布时间倒序，含 Pre-release）：开启「接受预发布版更新」时用它取最新一条 */
@@ -33,7 +36,7 @@ object UpdateChecker {
 
     private const val TAG = "YunX-Update"
 
-    fun releasePageUrl(tag: String): String = "https://github.com/${releaseRepo()}/releases/tag/$tag"
+    fun releasePageUrl(tag: String): String = "${repoUrl()}/releases/tag/$tag"
 
     /** GitHub 下载加速镜像站前缀（国内直连 GitHub 慢/失败时的兜底下载通道） */
     const val MIRROR_PREFIX = "https://cdn.gh-proxy.org/"

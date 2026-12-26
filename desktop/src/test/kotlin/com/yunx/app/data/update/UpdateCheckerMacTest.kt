@@ -16,6 +16,12 @@ class UpdateCheckerMacTest {
     }
 
     @Test
+    fun `links to the macOS fork on a Mac and upstream elsewhere`() {
+        assertEquals("https://github.com/0xSelenicDove/YunX-Desktop", UpdateChecker.repoUrl(isMac = true))
+        assertEquals("https://github.com/tidain/YunX-Desktop", UpdateChecker.repoUrl(isMac = false))
+    }
+
+    @Test
     fun `leaves the build number out of the first Mac build of a version`() {
         assertEquals("1.3.5-macos", UpdateChecker.versionName("1.3.5", macBuild = 1, isMac = true))
         assertEquals("1.3.5", UpdateChecker.versionName("1.3.5", macBuild = 1, isMac = false))
